@@ -159,6 +159,9 @@ class UTXOList(MyTreeWidget, PrintError):
                 utxo_item.setToolTip(0, tool_tip0)
             utxo_item.setToolTip(4, name)  # just in case they like to see lots of hex digits :)
             utxo_item.DataRole = Qt.UserRole+100 # set this here to avoid sorting based on Qt.UserRole+1
+            # numeric sort keys; parsing the display text per comparison is too slow for big wallets
+            utxo_item.setData(self.Col.amount, utxo_item.DataRole, x['value'])
+            utxo_item.setData(self.Col.height, utxo_item.DataRole, height)
             utxo_item.setFont(0, self.monospaceFont)
             utxo_item.setFont(2, self.monospaceFont)
             utxo_item.setFont(4, self.monospaceFont)
