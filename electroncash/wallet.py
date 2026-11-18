@@ -1409,6 +1409,14 @@ class Abstract_Wallet(PrintError, SPVDelegate):
             return cb_height + cb_maturity_legacy > mempool_height
         return cb_ticks + COINBASE_MATURITY_TICKS > mempool_ticks
 
+    def _coinbase_maturity_key(self, mempool_height):
+        """Returns what coinbase maturity depends on besides the coin's own height. Mempool ticks pin down the
+        1-min blocks activation height, so the coin's ticks follow from them."""
+        ticks = None
+        if self.network:
+            ticks = self.network.blockchain().tick_count_for_height(mempool_height, no_slow_path=True)
+        return mempool_height, ticks
+
     def get_addr_balance(self, address, exclude_frozen_coins=False, *, tokens=False):
         """ Returns the balance of a bitcoin address as a tuple of:
             (confirmed_matured, unconfirmed, unmatured) if tokens == False or
@@ -1417,16 +1425,22 @@ class Abstract_Wallet(PrintError, SPVDelegate):
             freezing, not address-level. """
         assert isinstance(address, Address)
         mempoolHeight = self.get_local_height() + 1
+        maturity_key = None  # only needed for addresses holding coinbase coins
         return_arity = 3 + int(tokens)
         if not exclude_frozen_coins:
             # Note: We do not use the cache when excluding frozen coins as frozen status is
             # a dynamic quantity that can change at any time in the UI
             cached = self._addr_bal_cache.get(address)
             if cached is not None:
+                cached_key, cached_result = cached
                 # Account for the possible variation in tokens arg, leading to cached 3-tuple vs 4-tuple...
                 # Ensure the cached value has the arity we need for this invocation
-                if len(cached) >= return_arity:
-                    return cached[:return_arity]
+                if len(cached_result) >= return_arity:
+                    if cached_key is None:
+                        return cached_result[:return_arity]
+                    maturity_key = self._coinbase_maturity_key(mempoolHeight)
+                    if cached_key == maturity_key:
+                        return cached_result[:return_arity]
         received, sent = self.get_addr_io(address)
         c = u = x = 0
         tok_locked = 0
@@ -1452,40 +1466,19 @@ class Abstract_Wallet(PrintError, SPVDelegate):
                 tok_locked += v
 
         result = (c, u, x, tok_locked)[:return_arity]
-        if not exclude_frozen_coins and not had_cb:
+        if not exclude_frozen_coins:
             # Cache the results.
             # Cache needs to be invalidated if a transaction is added to/
             # removed from addr history.  (See self._addr_bal_cache calls
             # related to this littered throughout this file).
             #
-            # Note that as a performance tweak we don't ever cache balances for
-            # addresses involving coinbase coins. The rationale being as
-            # follows: Caching of balances of the coinbase addresses involves
-            # a dynamic quantity: maturity of the coin (which considers the
-            # ever-changing block height).
-            #
-            # There wasn't a good place in this codebase to signal the maturity
-            # happening (and thus invalidate the cache entry for the exact
-            # address that holds the coinbase coin in question when a new
-            # block is found that matures a coinbase coin).
-            #
-            # In light of that fact, a possible approach would be to invalidate
-            # this entire cache when a new block arrives (this is what Electrum
-            # does). However, for Electron Cash with its focus on many addresses
-            # for privacy features such as integrated CashFusion --
-            # being notified in the wallet and invalidating the *entire* cache
-            # whenever a new block arrives (which is the exact time you do
-            # the most GUI refreshing and calling of this function) seems a bit
-            # heavy-handed, just for sake of the (relatively rare, for the
-            # average user) coinbase-carrying addresses.
-            #
-            # It's not a huge performance hit for the coinbase addresses to
-            # simply not cache their results, and have this function recompute
-            # their balance on each call, when you consider that as a
-            # consequence of this policy, all the other addresses that are
-            # non-coinbase can benefit from a cache that stays valid for longer
-            # than 1 block (so long as their balances haven't changed).
-            self._addr_bal_cache[address] = result  # Note that the arity of `result` may be 3 or 4 here
+            # Coinbase maturity depends on the chain tip, so balances of
+            # addresses with coinbase coins are only valid for the tip they
+            # were computed for.
+            cache_key = None
+            if had_cb:
+                cache_key = maturity_key or self._coinbase_maturity_key(mempoolHeight)
+            self._addr_bal_cache[address] = (cache_key, result)  # Note that the arity of `result` may be 3 or 4 here
         return result
 
     def get_spendable_coins(self, domain, config, isInvoice=False):
