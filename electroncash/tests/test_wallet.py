@@ -137,3 +137,31 @@ class TestCreateRestoreWallet(WalletTestCase):
         self.assertEqual('Kz7FS9Adyj6RgSVGx5YLjZPanUhuze4yvcziZ1qLA24a3GJJZvBr',
                          wallet.export_private_key(addr0, password=None))
         self.assertEqual(1, len(wallet.get_receiving_addresses()))
+
+
+class TestAddrBalanceCache(WalletTestCase):
+
+    def test_coinbase_balance_matures_with_height(self):
+        text = 'qr2q6aadv6nxmqwjt8qmax76yqp09mlqzq5jsz5fe9'
+        w = restore_wallet_from_text(text, path=self.wallet_path, config=self.config)['wallet']
+        addr = w.get_receiving_addresses()[0]
+        txid = '11' * 32
+        w._history[addr] = [(txid, 1000)]
+        w.txo[txid] = {addr: [(0, 5000, True)]}
+
+        w.storage.put('stored_height', 1050)
+        self.assertEqual((0, 0, 5000), w.get_addr_balance(addr))
+
+        w.storage.put('stored_height', 1100)
+        self.assertEqual((5000, 0, 0), w.get_addr_balance(addr))
+
+    def test_add_tx_to_history_invalidates_balance(self):
+        text = 'qr2q6aadv6nxmqwjt8qmax76yqp09mlqzq5jsz5fe9'
+        w = restore_wallet_from_text(text, path=self.wallet_path, config=self.config)['wallet']
+        addr = w.get_receiving_addresses()[0]
+        self.assertEqual((0, 0, 0), w.get_addr_balance(addr))
+
+        txid = '22' * 32
+        w.txo[txid] = {addr: [(0, 7000, False)]}
+        w.add_tx_to_history(txid)
+        self.assertEqual((0, 7000, 0), w.get_addr_balance(addr))
