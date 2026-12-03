@@ -154,3 +154,14 @@ class TestAddrBalanceCache(WalletTestCase):
 
         w.storage.put('stored_height', 1100)
         self.assertEqual((5000, 0, 0), w.get_addr_balance(addr))
+
+    def test_add_tx_to_history_invalidates_balance(self):
+        text = 'qr2q6aadv6nxmqwjt8qmax76yqp09mlqzq5jsz5fe9'
+        w = restore_wallet_from_text(text, path=self.wallet_path, config=self.config)['wallet']
+        addr = w.get_receiving_addresses()[0]
+        self.assertEqual((0, 0, 0), w.get_addr_balance(addr))
+
+        txid = '22' * 32
+        w.txo[txid] = {addr: [(0, 7000, False)]}
+        w.add_tx_to_history(txid)
+        self.assertEqual((0, 7000, 0), w.get_addr_balance(addr))
