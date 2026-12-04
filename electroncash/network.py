@@ -47,6 +47,7 @@ from . import blockchain
 from . import version
 from .tor import TorController, check_proxy_bypass_tor_control
 from .utils import Event
+from .checkpoint_extender import CheckpointExtender, MMR_AVAILABLE
 
 DEFAULT_AUTO_CONNECT = True
 # Versions prior to 4.0.15 had this set to True, but we opted for False to
@@ -231,12 +232,24 @@ class Network(util.DaemonThread):
 
     tor_controller: TorController = None
 
+    SHV_CHUNK_SIZE = 26  # Simple Header Verification (SHV): we request this much headers for historical transactions SPV verification
+
     def __init__(self, config=None):
         if config is None:
             config = {}  # Do not use mutables as default values!
         util.DaemonThread.__init__(self)
         self.name = "Net" + self.name
         self.config = SimpleConfig(config) if isinstance(config, dict) else config
+
+        # Apply any checkpoint overrides from config
+        result = networks._apply_config_overrides(self.config)
+        if result is True:
+            self.print_error("using custom checkpoint: height={} merkle_root={}".format(
+                networks.net.VERIFICATION_BLOCK_HEIGHT,
+                networks.net.VERIFICATION_BLOCK_MERKLE_ROOT))
+        elif result is False:
+            self.print_error("invalid checkpoint override in config, using defaults")
+
         self.num_server = 10 if not self.config.get('oneserver') else 0
         self.blockchains = blockchain.read_blockchains(self.config)
         self.print_error("blockchains", self.blockchains.keys())
@@ -273,6 +286,12 @@ class Network(util.DaemonThread):
         self.debug = False
         self.irc_servers = {} # returned by interface (list from irc)
         self.recent_servers = self.read_recent_servers()
+
+        # Automatic checkpoint extension
+        self.checkpoint_extender: Optional[CheckpointExtender] = None
+        if MMR_AVAILABLE and self.config.get('verification_block_auto_extend', False):
+            self.checkpoint_extender = CheckpointExtender(self, self.config)
+            self.print_error("Checkpoint auto-extension enabled")
 
         self.banner = ''
         self.donation_address = ''
@@ -1173,8 +1192,8 @@ class Network(util.DaemonThread):
         self.requested_chunks.add(chunk_index)
 
         interface.print_error("requesting chunk {}".format(chunk_index))
-        chunk_base_height = chunk_index * 2016
-        chunk_count = 2016
+        chunk_base_height = chunk_index * self.SHV_CHUNK_SIZE
+        chunk_count = self.SHV_CHUNK_SIZE
         return self.request_headers(interface, chunk_base_height, chunk_count, silent=True)
 
     def request_headers(self, interface, base_height, count, silent=False):
@@ -1209,16 +1228,16 @@ class Network(util.DaemonThread):
         params = response.get('params')
         if not request or result is None or params is None or error is not None:
             interface.print_error(error or 'bad response')
-            # Ensure the chunk can be rerequested, but only if the request originated from us.
-            if request and request[1][0] // 2016 in self.requested_chunks:
-                self.requested_chunks.remove(request[1][0] // 2016)
+            # Ensure the SHV chunk can be rerequested, but only if the request originated from us.
+            if request and request[1][0] // self.SHV_CHUNK_SIZE in self.requested_chunks:
+                self.requested_chunks.remove(request[1][0] // self.SHV_CHUNK_SIZE)
             return
 
         # Ignore unsolicited chunks
         request_params = request[1]
         request_base_height = request_params[0]
         expected_header_count = request_params[1]
-        index = request_base_height // 2016
+        index = request_base_height // self.SHV_CHUNK_SIZE
         if request_params != params:
             interface.print_error("unsolicited chunk base_height={} count={}".format(request_base_height, expected_header_count))
             return
@@ -1261,10 +1280,7 @@ class Network(util.DaemonThread):
         verification_top_height = self.checkpoint_servers_verified.get(interface.server, {}).get('height', None)
         was_verification_request = False
         if verification_top_height is not None:
-            if not networks.net.REGTEST:
-                was_verification_request = request_base_height == verification_top_height - 147 + 1 and actual_header_count == 147
-            else:
-                was_verification_request = request_base_height == verification_top_height - 50 + 1 and actual_header_count == 50
+            was_verification_request = request_base_height == verification_top_height - networks.net.VERIFICATION_CHUNK_SIZE + 1 and actual_header_count == networks.net.VERIFICATION_CHUNK_SIZE
 
         initial_interface_mode = interface.mode
         if interface.mode == Interface.MODE_VERIFICATION:
@@ -1314,6 +1330,13 @@ class Network(util.DaemonThread):
         # This interface was verified above. Get it syncing.
         if initial_interface_mode == Interface.MODE_VERIFICATION:
             self._process_latest_tip(interface)
+            # Bootstrap MMR accumulator from the verified proof
+            if self.checkpoint_extender and not self.checkpoint_extender.is_bootstrapped():
+                self.checkpoint_extender.bootstrap(
+                    checkpoint_height=header_height,
+                    header_hex=header,
+                    merkle_branch=result["branch"]
+                )
             return
 
         # If not finished, get the next chunk.
@@ -1581,14 +1604,32 @@ class Network(util.DaemonThread):
     def init_headers_file(self):
         b = self.blockchains[0]
         filename = b.path()
-        # NB: HEADER_SIZE = 80 bytes
-        length = blockchain.HEADER_SIZE * (networks.net.VERIFICATION_BLOCK_HEIGHT + 1)
-        if not os.path.exists(filename) or os.path.getsize(filename) < length:
-            with open(filename, 'wb') as f:
-                if length>0:
-                    f.seek(length-1)
+        checkpoint_height = networks.net.VERIFICATION_BLOCK_HEIGHT
+
+        if checkpoint_height is not None:
+            # File should contain at least headers [0, checkpoint_height] inclusive
+            required_length = blockchain.HEADER_SIZE * (checkpoint_height + 1)
+
+            if os.path.exists(filename):
+                current_length = os.path.getsize(filename)
+            else:
+                current_length = 0
+
+            if current_length < required_length:
+                # Extend file with sparse allocation
+                mode = 'r+b' if current_length > 0 else 'wb'
+                with open(filename, mode) as f:
+                    f.seek(required_length - 1)
                     f.write(b'\x00')
-        util.ensure_sparse_file(filename)
+                    f.flush()
+                    os.fsync(f.fileno())
+                util.ensure_sparse_file(filename)
+        else:
+            # No checkpoint - just ensure file exists
+            if not os.path.exists(filename):
+                with open(filename, 'wb') as f:
+                    pass
+
         with b.lock:
             b.update_size()
 
@@ -1608,6 +1649,12 @@ class Network(util.DaemonThread):
                 self.run_jobs()    # Synchronizer and Verifier and Fx
             self.process_pending_sends()
         self.stop_network()
+
+        # Extend checkpoint on shutdown and prune headers below new checkpoint
+        if self.checkpoint_extender and self.checkpoint_extender.is_bootstrapped():
+            self.print_error("Extending checkpoint before shutdown...")
+            if self.checkpoint_extender.extend_and_save():
+                self.checkpoint_extender.prune_below_checkpoint()
 
         self.tor_controller.active_port_changed.remove(self.on_tor_port_changed)
         self.tor_controller.stop()
@@ -1704,11 +1751,7 @@ class Network(util.DaemonThread):
             if self.checkpoint_height is None:
                 self.checkpoint_height = interface.tip - 100
             self.checkpoint_servers_verified[interface.server] = { 'root': None, 'height': self.checkpoint_height }
-            # We need at least 147 headers before the post checkpoint headers for daa calculations.
-            if not networks.net.REGTEST:
-                self._request_headers(interface, self.checkpoint_height - 147 + 1, 147, self.checkpoint_height)
-            else:
-                self._request_headers(interface, self.checkpoint_height - 50 + 1, 50, self.checkpoint_height)
+            self._request_headers(interface, self.checkpoint_height - networks.net.VERIFICATION_CHUNK_SIZE + 1, networks.net.VERIFICATION_CHUNK_SIZE, self.checkpoint_height)
         else:
             # We already have them verified, maybe we got disconnected.
             interface.print_error("request_initial_proof_and_headers bypassed")
@@ -2023,7 +2066,7 @@ class Network(util.DaemonThread):
         return _("An error occurred broadcasting the transaction")
 
     # Used by the verifier job.
-    def get_merkle_for_transaction(self, tx_hash, tx_height, callback, max_qlen=10):
+    def get_merkle_for_transaction(self, tx_hash, tx_height, callback, max_qlen=20):
         """ Asynchronously enqueue a request for a merkle proof for a tx.
             Note that the callback param is required.
             May return None if too many requests were enqueued (max_qlen) or
