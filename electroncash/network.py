@@ -2030,9 +2030,9 @@ class Network(util.DaemonThread):
             if there is no interface.
             Client code should handle the None return case appropriately.
             By default max_qlen is 100, lowered to the user's unanswered-requests throttle limit if that is
-            smaller, so servers that drop clients for flooding still see at most that many pending requests. """
+            smaller, so a lowered limit also bounds how many merkle requests the verifier keeps pending. """
         if max_qlen is None:
-            max_qlen = min(100, Interface.get_req_throttle_params(self.config).max)
+            max_qlen = max(1, min(100, Interface.get_req_throttle_params(self.config).max))
         return self.queue_request('blockchain.transaction.get_merkle',
                                   [tx_hash, tx_height],
                                   callback=callback, max_qlen=max_qlen)
