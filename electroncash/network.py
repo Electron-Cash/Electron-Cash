@@ -2022,8 +2022,9 @@ class Network(util.DaemonThread):
             return _("The transaction could not be decoded.")
         return _("An error occurred broadcasting the transaction")
 
-    # Used by the verifier job.
-    def get_merkle_for_transaction(self, tx_hash, tx_height, callback, max_qlen=10):
+    # Used by the verifier job. max_qlen caps all unanswered network requests while queueing proofs; the
+    # interface's own throttle (network_unanswered_requests_throttle) still limits what goes on the wire.
+    def get_merkle_for_transaction(self, tx_hash, tx_height, callback, max_qlen=100):
         """ Asynchronously enqueue a request for a merkle proof for a tx.
             Note that the callback param is required.
             May return None if too many requests were enqueued (max_qlen) or
