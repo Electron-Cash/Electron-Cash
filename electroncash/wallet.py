@@ -1507,6 +1507,10 @@ class Abstract_Wallet(PrintError, SPVDelegate):
                 domain = self.get_addresses()
             if exclude_frozen:
                 domain = set(domain) - self.frozen_addresses
+            if tokens_only:
+                # Token data only comes from ct_txo, so addresses absent from it hold no token UTXOs.
+                token_addrs = {addr for addr_map in self.ct_txo.values() for addr in addr_map}
+                domain = [addr for addr in domain if addr in token_addrs]
             for addr in domain:
                 utxos = self.get_addr_utxo(addr)
                 len_before = len(coins)
