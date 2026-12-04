@@ -2023,12 +2023,16 @@ class Network(util.DaemonThread):
         return _("An error occurred broadcasting the transaction")
 
     # Used by the verifier job.
-    def get_merkle_for_transaction(self, tx_hash, tx_height, callback, max_qlen=10):
+    def get_merkle_for_transaction(self, tx_hash, tx_height, callback, max_qlen=None):
         """ Asynchronously enqueue a request for a merkle proof for a tx.
             Note that the callback param is required.
             May return None if too many requests were enqueued (max_qlen) or
             if there is no interface.
-            Client code should handle the None return case appropriately. """
+            Client code should handle the None return case appropriately.
+            By default max_qlen is 100, lowered to the user's unanswered-requests throttle limit if that is
+            smaller, so a lowered limit also bounds how many merkle requests the verifier keeps pending. """
+        if max_qlen is None:
+            max_qlen = max(1, min(100, Interface.get_req_throttle_params(self.config).max))
         return self.queue_request('blockchain.transaction.get_merkle',
                                   [tx_hash, tx_height],
                                   callback=callback, max_qlen=max_qlen)
