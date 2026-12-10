@@ -181,6 +181,7 @@ setup(
         'electroncash_plugins.shuffle_deprecated',
         'electroncash_plugins.satochip',
         'electroncash_plugins.fusion',
+        'electroncash_plugins.wizardconnect',
     ],
     package_data={
         'electroncash': [
@@ -205,6 +206,10 @@ setup(
         'electroncash_plugins.fusion': [
             '*.svg', '*.png',
             'protobuf/fusion.proto'
+        ],
+        'electroncash_plugins.wizardconnect': [
+            '*.png',
+            'LICENSE'
         ],
         # On Linux and Windows this means adding electroncash_gui/qt/data/*.ttf
         # On Darwin we don't use that font, so we don't add it to save space.
