@@ -86,6 +86,7 @@ a = Analysis([home+'electron-cash',
               home+'electroncash_plugins/satochip/qt.py',  # Satochip
               home+'electroncash_plugins/fusion/fusion.py', # CashFusion
               home+'electroncash_plugins/fusion/qt.py', # CashFusion
+              home+'electroncash_plugins/wizardconnect/qt.py', # WizardConnect
               ],
              binaries=binaries,
              datas=datas,
