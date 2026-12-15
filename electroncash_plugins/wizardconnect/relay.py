@@ -12,6 +12,7 @@ import struct
 import threading
 import time
 
+from electroncash.interface import ca_path
 from electroncash.util import PrintError
 
 from . import nostr
@@ -188,7 +189,9 @@ class NostrRelayThread(threading.Thread, PrintError):
                     raw_sock.close()
                     return
                 raw_sock.settimeout(max(0.1, self._stop_deadline - time.time()))
-            ctx = ssl.create_default_context()
+            # Use the CA bundle Electron Cash ships; the macOS app has no
+            # system trust store that Python can read.
+            ctx = ssl.create_default_context(cafile=ca_path)
             self._sock = ctx.wrap_socket(raw_sock, server_hostname=host)
         else:
             self._sock = raw_sock
