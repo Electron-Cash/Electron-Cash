@@ -718,10 +718,13 @@ class TokenList(MyTreeWidget, util.PrintError):
             menu.addSeparator()
             num_utxos = len(non_frozen_utxos)
             if num_utxos:
+                # Only top-level category groups include future coins. Leaf rows select specific outputs.
+                categories = {item.data(0, self.DataRoles.token_id) for item in selected
+                              if item.parent() is None and item.childCount()}
                 menu.addAction(QtGui.QIcon(":icons/tab_send.png"),
                                ngettext("Send Token", "Send Tokens", num_utxos)
                                + (f" ({num_utxos})" if num_utxos > 1 else "") + "...",
-                               lambda: self.send_tokens(non_frozen_utxos))
+                               lambda: self.send_tokens(non_frozen_utxos, follow_categories=categories))
             num_editable_utxos = len(non_frozen_utxos_that_are_editable)
             if num_editable_utxos:
                 menu.addAction(QtGui.QIcon(":icons/edit_nft.png"),
@@ -762,9 +765,9 @@ class TokenList(MyTreeWidget, util.PrintError):
         return deduped_utxos
 
     @if_not_dead
-    def send_tokens(self, utxos: List[Dict[str, Any]]):
+    def send_tokens(self, utxos: List[Dict[str, Any]], *, follow_categories=()):
         utxos = self.dedupe_utxos(utxos)
-        self.parent.send_tokens(utxos)
+        self.parent.send_tokens(utxos, follow_categories=follow_categories)
 
     @if_not_dead
     def edit_tokens(self, utxos: List[Dict[str, Any]]):

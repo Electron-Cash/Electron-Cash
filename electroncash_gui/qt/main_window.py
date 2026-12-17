@@ -1624,11 +1624,25 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
             self.update_receive_address_widget()
 
     def update_sent_token_combobox(self):
+        token_id = self.token_c.currentData(TokenSendComboBox.DataRoles.token_id)
         tokens, tokens_grouped = self.send_token_util.get_wallet_fungible_only_tokens()
         self.tokens = tokens
         self.tokens_grouped = tokens_grouped
 
-        self.token_c.fill_token_items(self.tokens, self.tokens_grouped, self.token_meta)
+        # Keep a pending payment in token mode even if all its coins are temporarily reserved.
+        # Only a user selection should clear the amount.
+        with QSignalBlocker(self.token_c):
+            if token_id:
+                tokens.setdefault(token_id, [])
+            self.token_c.fill_token_items(tokens, tokens_grouped, self.token_meta)
+            if token_id:
+                self.token_c.setCurrentIndex(self.token_c.findData(token_id, TokenSendComboBox.DataRoles.token_id))
+                self._update_token_max_label()
+        self.update_fee()
+
+    def _update_token_max_label(self):
+        max_token_amt = self.token_c.currentData(TokenSendComboBox.DataRoles.max_formated_token_amount_available)
+        self.token_amount_max_label.setText(f"{_('&Maximum Available Tokens')}: {max_token_amt}")
 
     def clear_receive_tab(self):
         self.expires_label.hide()
@@ -1755,7 +1769,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
         token_label.setBuddy(self.token_c)
         grid.addWidget(self.token_c, 3, 1, 1, -1)
 
-        self.send_token_util = TokenSendUtil(self.wallet, self.token_meta, self.config)
+        self.send_token_util = TokenSendUtil(self.wallet, self.token_meta, self.config, window=self)
         self.tokens: DefaultDict[List[Dict]] = defaultdict(list)
         self.tokens_grouped: DefaultDict[DefaultDict[List[Dict]]] = defaultdict(lambda: defaultdict(list))
 
@@ -1780,8 +1794,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
                 self.token_amount_e.clear()
                 self.token_amount_e.setDisabled(False)
                 self.token_max_button.setDisabled(False)
-                max_token_amt = self.token_c.currentData(TokenSendComboBox.DataRoles.max_formated_token_amount_available)
-                self.token_amount_max_label.setText(f"{_('&Maximum Available Tokens')}: {max_token_amt}")
+                self._update_token_max_label()
 
                 token_amount_label.setVisible(True)
                 self.token_amount_e.setVisible(True)
@@ -2406,6 +2419,9 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
     # It might be a good idea to combine this with read_send_tab() later.
     def read_send_token_tab(self):
         token_id = self.token_c.currentData(TokenSendComboBox.DataRoles.token_id)
+        if not self.tokens.get(token_id):
+            self.show_error(_("Not enough funds"))
+            return
 
         errors = self.payto_e.get_errors()
         if errors:
@@ -2433,7 +2449,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
         tx_desc = self.message_e.text()
 
         amount = self._parse_token_amount(token_id)
-        if amount is None:
+        if amount is None or amount <= 0:
             self.show_error(_('Invalid Token Amount'))
             return
 
@@ -6044,7 +6060,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
         self.create_new_token_dialog.activateWindow()
         self.create_new_token_dialog.raise_()
 
-    def _send_or_edit_tokens_common(self, utxos: List[Dict[str, Any]], form_mode: int):
+    def _send_or_edit_tokens_common(self, utxos: List[Dict[str, Any]], form_mode: int, *, follow_categories=()):
         from .token_send import SendTokenForm
         assert all(isinstance(u['token_data'], token.OutputData) for u in utxos)
         modes = {0: SendTokenForm.FormMode.send, 1: SendTokenForm.FormMode.edit, 2: SendTokenForm.FormMode.mint}
@@ -6060,7 +6076,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
                 form.accept()
 
         self._send_token_form = form = SendTokenForm(self, utxos, broadcast_callback=broadcast_done,
-                                                     form_mode=form_mode)
+                                                     form_mode=form_mode, follow_categories=follow_categories)
         form.open()
 
         weak_self = weakref.ref(self)
@@ -6076,8 +6092,8 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, PrintError):
         form.accepted.connect(on_close)
         form.rejected.connect(on_close)
 
-    def send_tokens(self, utxos: List[Dict[str, Any]]):
-        self._send_or_edit_tokens_common(utxos, form_mode=0)
+    def send_tokens(self, utxos: List[Dict[str, Any]], *, follow_categories=()):
+        self._send_or_edit_tokens_common(utxos, form_mode=0, follow_categories=follow_categories)
 
     def edit_tokens(self, utxos: List[Dict[str, Any]]):
         self._send_or_edit_tokens_common(utxos, form_mode=1)

@@ -7,10 +7,12 @@ import json
 
 from io import StringIO
 from ..storage import WalletStorage, FINAL_SEED_VERSION
+from .. import token
 from .. import wallet
-from ..wallet import create_new_wallet, restore_wallet_from_text
+from ..wallet import TokenSendSpec, create_new_wallet, restore_wallet_from_text
 from ..simple_config import SimpleConfig
 from ..address import Address
+from ..transaction import Transaction
 
 
 class FakeSynchronizer(object):
@@ -165,3 +167,165 @@ class TestAddrBalanceCache(WalletTestCase):
         w.txo[txid] = {addr: [(0, 7000, False)]}
         w.add_tx_to_history(txid)
         self.assertEqual((0, 7000, 0), w.get_addr_balance(addr))
+
+
+class TestTokenSendHookAndSighashCache(WalletTestCase):
+
+    def _fund(self, w, txid, vout, addr, value, token_data=None):
+        hist = w._history.setdefault(addr, [])
+        if (txid, 100) not in hist:
+            hist.append((txid, 100))
+        w.txo.setdefault(txid, {}).setdefault(addr, []).append((vout, value, False))
+        if token_data is not None:
+            w.ct_txo.setdefault(txid, {}).setdefault(addr, {})[vout] = token_data
+        return dict(
+            prevout_hash=txid, prevout_n=vout, address=addr, value=value, height=100,
+            coinbase=False, is_frozen_coin=False, slp_token=None, token_data=token_data,
+        )
+
+    def _make_spec(self, w, tok_utxos, bch_utxos, cat_hex, amount, send_satoshis=0):
+        addrs = w.get_receiving_addresses()
+        spec = TokenSendSpec()
+        spec.payto_addr = addrs[6]
+        spec.change_addr = addrs[7]
+        spec.feerate = 1000
+        spec.send_satoshis = send_satoshis
+        spec.token_utxos = TokenSendSpec.make_token_utxos_dict(tok_utxos)
+        spec.non_token_utxos = TokenSendSpec.make_token_utxos_dict(bch_utxos)
+        spec.send_fungible_amounts = {cat_hex: amount}
+        return spec
+
+    def test_token_send_without_plugin_and_with_avoid_linking_hook(self):
+        mnemonic = 'head frost nest keep flavor winner pretty mimic truly sense snack laugh'
+        w = restore_wallet_from_text(mnemonic, path=self.wallet_path, config=self.config)['wallet']
+        addrs = w.get_receiving_addresses()
+        cat_bytes = bytes.fromhex('11' * 32)
+        cat_hex = cat_bytes[::-1].hex()
+        ft = lambda amt: token.OutputData(id=cat_bytes, amount=amt, bitfield=token.Structure.HasAmount)
+
+        tx_a, tx_b, tx_c, tx_d = 'aa' * 32, 'bb' * 32, 'cc' * 32, 'dd' * 32
+        tok_a1 = self._fund(w, tx_a, 1, addrs[0], 1000, ft(50))
+        tok_a2 = self._fund(w, tx_a, 2, addrs[1], 1000, ft(50))
+        tok_b1 = self._fund(w, tx_b, 1, addrs[2], 1000, ft(50))
+        bch_a = self._fund(w, tx_a, 3, addrs[3], 50000)
+        bch_c = self._fund(w, tx_c, 0, addrs[4], 10000)
+        tiny_d = self._fund(w, tx_d, 0, addrs[5], 1000)
+
+        # Baseline with no plugin hook: spends token UTXOs in dict order (tx_a:1, tx_a:2)
+        spec = self._make_spec(w, [tok_a1, tok_a2, tok_b1], [bch_a, bch_c], cat_hex, 80, send_satoshis=5000)
+        tx = w.make_token_send_tx(self.config, spec)
+        tok_ins = [(i['prevout_hash'], i['prevout_n']) for i in tx.inputs() if i.get('token_data')]
+        self.assertEqual(tok_ins, [(tx_a, 1), (tx_a, 2)])
+
+        # With token_send_avoid_linking returning {tx_a}: round-robin picks tx_a:1 and tx_b:1,
+        # and BCH funding skips tx_a:3 in favor of independent tx_c:0.
+        orig_run_hook = wallet.run_hook
+        wallet.run_hook = lambda name, *a, **kw: ({tx_a} if name == 'token_send_avoid_linking' else orig_run_hook(name, *a, **kw))
+        try:
+            spec2 = self._make_spec(w, [tok_a1, tok_a2, tok_b1], [bch_a, bch_c], cat_hex, 80, send_satoshis=5000)
+            tx2 = w.make_token_send_tx(self.config, spec2)
+            tok_ins2 = [(i['prevout_hash'], i['prevout_n']) for i in tx2.inputs() if i.get('token_data')]
+            bch_ins2 = [(i['prevout_hash'], i['prevout_n']) for i in tx2.inputs() if not i.get('token_data')]
+            self.assertEqual(tok_ins2, [(tx_a, 1), (tx_b, 1)])
+            self.assertEqual(bch_ins2, [(tx_c, 0)])
+
+            # Rollback & fallback: when independent BCH is insufficient (1000 sats < 5000 + fee),
+            # the failed first pass drops partial inputs cleanly and retries with full BCH set.
+            spec3 = self._make_spec(w, [tok_a1, tok_a2, tok_b1], [bch_a, tiny_d], cat_hex, 80, send_satoshis=5000)
+            tx3 = w.make_token_send_tx(self.config, spec3)
+            bch_ins3 = [(i['prevout_hash'], i['prevout_n']) for i in tx3.inputs() if not i.get('token_data')]
+            self.assertEqual(bch_ins3, [(tx_a, 3)])
+            self.assertEqual(len(tx3.inputs()), 3)
+
+            # When only BCH comes from tx_a and tok_b1 independently covers the FT payment,
+            # deprioritize tx_a tokens so the payment uses tok_b1 + bch_a with zero same-tx linkage.
+            spec_d21 = self._make_spec(w, [tok_a1, tok_b1], [bch_a], cat_hex, 30, send_satoshis=5000)
+            tx_d21 = w.make_token_send_tx(self.config, spec_d21)
+            tok_ins_d21 = [(i['prevout_hash'], i['prevout_n']) for i in tx_d21.inputs() if i.get('token_data')]
+            bch_ins_d21 = [(i['prevout_hash'], i['prevout_n']) for i in tx_d21.inputs() if not i.get('token_data')]
+            self.assertEqual(tok_ins_d21, [(tx_b, 1)])
+            self.assertEqual(bch_ins_d21, [(tx_a, 3)])
+
+            # Sibling-avoidance reordering must never make an originally affordable payment fail.
+            tx_e, tx_f = 'ee' * 32, 'ff' * 32
+            a1 = self._fund(w, tx_e, 1, addrs[8], 1000, ft(10))
+            a2 = self._fund(w, tx_e, 2, addrs[9], 1000, ft(10))
+            b1 = self._fund(w, tx_f, 1, addrs[10], 700, ft(10))
+            wallet.run_hook = lambda name, *a, **kw: ({tx_e} if name == 'token_send_avoid_linking' else orig_run_hook(name, *a, **kw))
+            spec_d01 = self._make_spec(w, [a1, a2, b1], [], cat_hex, 20, send_satoshis=800)
+            tx_d01 = w.make_token_send_tx(self.config, spec_d01)
+            tok_ins_d01 = [(i['prevout_hash'], i['prevout_n']) for i in tx_d01.inputs() if i.get('token_data')]
+            self.assertEqual(tok_ins_d01, [(tx_e, 1), (tx_e, 2)])
+
+            # Multi-conflict 3-tx fixture (A/B carry 20k BCH each, C has 0 BCH; separate={A, B};
+            # need 5000 FT + 30k sat -> iterative deprioritization finds C + BCH(A, B) with zero linkage).
+            tx_g, tx_h, tx_i = '10' * 32, '20' * 32, '30' * 32
+            tok_g = self._fund(w, tx_g, 1, addrs[11], 1000, ft(5000))
+            tok_h = self._fund(w, tx_h, 1, addrs[12], 1000, ft(5000))
+            tok_i = self._fund(w, tx_i, 1, addrs[13], 1000, ft(5000))
+            bch_g = self._fund(w, tx_g, 2, addrs[14], 20000)
+            bch_h = self._fund(w, tx_h, 2, addrs[15], 20000)
+            wallet.run_hook = lambda name, *a, **kw: ({tx_g, tx_h} if name == 'token_send_avoid_linking' else orig_run_hook(name, *a, **kw))
+            spec_n05 = self._make_spec(w, [tok_g, tok_h, tok_i], [bch_g, bch_h], cat_hex, 5000, send_satoshis=30000)
+            tx_n05 = w.make_token_send_tx(self.config, spec_n05)
+            tok_ins_n05 = [(i['prevout_hash'], i['prevout_n']) for i in tx_n05.inputs() if i.get('token_data')]
+            bch_ins_n05 = {(i['prevout_hash'], i['prevout_n']) for i in tx_n05.inputs() if not i.get('token_data')}
+            self.assertEqual(tok_ins_n05, [(tx_i, 1)])
+            self.assertEqual(bch_ins_n05, {(tx_g, 2), (tx_h, 2)})
+
+            # Single high-value conflict branching finds B+C funded by A (50k) instead of joint deprioritization.
+            tx_r1, tx_r2, tx_r3 = '41' * 32, '42' * 32, '43' * 32
+            tok_r1 = self._fund(w, tx_r1, 1, addrs[0], 1000, ft(1))
+            tok_r2 = self._fund(w, tx_r2, 1, addrs[1], 1000, ft(1))
+            tok_r3 = self._fund(w, tx_r3, 1, addrs[2], 1000, ft(1))
+            bch_r1 = self._fund(w, tx_r1, 2, addrs[3], 50000)
+            bch_r2 = self._fund(w, tx_r2, 2, addrs[4], 1000)
+            wallet.run_hook = lambda name, *a, **kw: ({tx_r1, tx_r2, tx_r3} if name == 'token_send_avoid_linking' else orig_run_hook(name, *a, **kw))
+            spec_r21 = self._make_spec(w, [tok_r1, tok_r2, tok_r3], [bch_r1, bch_r2], cat_hex, 2, send_satoshis=10000)
+            tx_r21 = w.make_token_send_tx(self.config, spec_r21)
+            tok_ins_r21 = {(i['prevout_hash'], i['prevout_n']) for i in tx_r21.inputs() if i.get('token_data')}
+            bch_ins_r21 = {(i['prevout_hash'], i['prevout_n']) for i in tx_r21.inputs() if not i.get('token_data')}
+            self.assertEqual(tok_ins_r21, {(tx_r2, 1), (tx_r3, 1)})
+            self.assertEqual(bch_ins_r21, {(tx_r1, 2)})
+
+            # Batching must never turn an affordable 2-input standard send into a >100kB nonstandard tx.
+            tx_big = '55' * 32
+            big_a1 = self._fund(w, tx_big, 1, addrs[0], 1000, ft(1))
+            big_a2 = self._fund(w, tx_big, 2, addrs[1], 1000, ft(1000))
+            others = [self._fund(w, f'{idx + 0x100:064x}', 1, addrs[idx % len(addrs)], 1000, ft(1))
+                      for idx in range(724)]
+            sep_big = {tx_big} | {u['prevout_hash'] for u in others}
+            wallet.run_hook = lambda name, *a, **kw: (sep_big if name == 'token_send_avoid_linking' else orig_run_hook(name, *a, **kw))
+            spec_r09 = self._make_spec(w, [big_a1, big_a2, *others], [], cat_hex, 725, send_satoshis=0)
+            tx_r09 = w.make_token_send_tx(self.config, spec_r09)
+            self.assertLessEqual(tx_r09.estimated_size(), 100_000)
+            self.assertLessEqual(len(tx_r09.inputs()), 2)
+
+            # spec.opreturn_msg aligns token_datas with outputs even when dust change is stripped.
+            wallet.run_hook = orig_run_hook
+            spec_op = self._make_spec(w, [tok_r1], [], cat_hex, 1, send_satoshis=0)
+            spec_op.opreturn_msg = b'hello'
+            tx_op = w.make_token_send_tx(self.config, spec_op)
+            self.assertEqual(len(tx_op.outputs()), len(tx_op.token_datas()))
+
+            # Retrying a failed TokenSendSpec without change_addr raises NotEnoughFunds, not AssertionError.
+            spec_retry = wallet.TokenSendSpec()
+            spec_retry.payto_addr = addrs[1]
+            spec_retry.feerate = 1000
+            spec_retry.send_satoshis = 999999999
+            spec_retry.token_utxos = {tx_r1 + ':1': tok_r1}
+            spec_retry.non_token_utxos = {}
+            spec_retry.send_fungible_amounts = {cat_hex: 1}
+            for _attempt in range(2):
+                with self.assertRaises(wallet.NotEnoughFunds):
+                    w.make_token_send_tx(self.config, spec_retry)
+        finally:
+            wallet.run_hook = orig_run_hook
+
+    def test_invalidate_common_sighash_cache_clears_utxos_cache(self):
+        tx = Transaction(None)
+        tx._cached_sighash_tup = ((1, 1), (b'a' * 32, b'b' * 32, b'c' * 32))
+        tx._cached_sighash_utxos = (1, b'd' * 32)
+        tx.invalidate_common_sighash_cache()
+        self.assertFalse(hasattr(tx, '_cached_sighash_tup'))
+        self.assertFalse(hasattr(tx, '_cached_sighash_utxos'))
