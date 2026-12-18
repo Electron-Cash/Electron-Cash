@@ -38,6 +38,8 @@ from PyQt5.QtWidgets import *
 from .util import PrintError
 from electroncash import wallet, address, token
 from electroncash.i18n import _
+from electroncash.plugins import run_hook
+from electroncash.util import NotEnoughFunds
 
 
 # This class is inspired by SendTokenForm.
@@ -45,16 +47,19 @@ from electroncash.i18n import _
 # align with wallet functionality.
 class TokenSendUtil(PrintError):
 
-    def __init__(self, wallet, token_meta, config):
+    def __init__(self, wallet, token_meta, config, window=None):
         self.wallet = wallet
         self.token_meta = token_meta
         self.config = config
+        self.window = window  # the send tab's window, for the plugins' coin filters
 
     def get_wallet_tokens(self, exclude_frozen=True):
         tokens: DefaultDict[List[Dict]] = defaultdict(list)
         tokens_grouped: DefaultDict[DefaultDict[List[Dict]]] = defaultdict(lambda: defaultdict(list))
 
-        token_utxos = self.wallet.get_utxos(exclude_frozen=exclude_frozen, tokens_only=True)
+        confirmed_only = bool(self.config.get('confirmed_only', False))
+        token_utxos = self.filtered_token_utxos(
+            self.wallet.get_utxos(exclude_frozen=exclude_frozen, confirmed_only=confirmed_only, tokens_only=True))
 
         # Setup data source; iterate over a sorted list of utxos
         def sort_func(u):
@@ -92,8 +97,25 @@ class TokenSendUtil(PrintError):
             total_amount += utxo['token_data'].amount
         return total_amount
 
+    def filtered_token_utxos(self, token_utxos):
+        """The token utxos the send tab may spend: plugins may leave some out (hook 'spendable_token_filter', e.g.
+        CashFusion with "Spend only fused coins")."""
+        token_utxos = list(token_utxos)
+        if self.window is not None:
+            run_hook('spendable_token_filter', self.window, token_utxos)
+        return token_utxos
+
     def get_ft_send_spec(self, addr, category_id, amount, tokens, send_satoshis=0, opreturn_msg=None, dummy=False):
-        token_utxos = tokens[category_id]
+        confirmed_only = bool(self.config.get('confirmed_only', False))
+        token_utxos = [u for u in tokens[category_id]
+                       if not self.wallet.is_frozen_coin(u) and not self.wallet.is_frozen(u['address'])
+                       and (not confirmed_only or u.get('height', 0) > 0)]
+        if hasattr(self.wallet, 'get_utxos'):
+            live_ops = {self.get_outpoint_longname(u)
+                        for u in self.wallet.get_utxos(exclude_frozen=True, confirmed_only=confirmed_only,
+                                                       tokens_only=True)}
+            token_utxos = [u for u in token_utxos if self.get_outpoint_longname(u) in live_ops]
+        token_utxos = self.filtered_token_utxos(token_utxos)
         feerate = self.config.fee_per_kb()
 
         # Setup data source; iterate over a sorted list of utxos
@@ -103,10 +125,8 @@ class TokenSendUtil(PrintError):
             return (token_display_name == '', token_display_name, td.id,
                     td.commitment, td.bitfield & 0x0f, self.get_outpoint_longname(u))
 
-        sorted_utxos = sorted(token_utxos, key=sort_func)
-
         utxos_by_name = dict()
-        for utxo in sorted_utxos:
+        for utxo in sorted(token_utxos, key=sort_func):
             td: token.OutputData = utxo['token_data']
             assert isinstance(td, token.OutputData)
             tid = td.id_hex
@@ -128,8 +148,10 @@ class TokenSendUtil(PrintError):
 
         spec.feerate = feerate
         spec.token_utxos = copy.deepcopy(utxos_by_name)
-        spec.non_token_utxos = {self.get_outpoint_longname(x): x
-                                for x in self.wallet.get_spendable_coins(None, self.config)}
+        coins = self.wallet.get_spendable_coins(None, self.config)
+        if self.window is not None:
+            run_hook('spendable_coin_filter', self.window, coins)  # as for the send tab's BCH
+        spec.non_token_utxos = {self.get_outpoint_longname(x): x for x in coins}
         spec.send_fungible_amounts = {category_id: amount}
 
         spec.opreturn_msg = opreturn_msg
@@ -149,7 +171,9 @@ class TokenSendUtil(PrintError):
     def estimate_max_bch_amount(self, token_id=None, token_amount=None):
         # make a dummy token spec
         tokens, _ = self.get_wallet_fungible_only_tokens()
-        tid = token_id if token_id else next(iter(tokens))
+        tid = token_id or next(iter(tokens), None)
+        if not tokens.get(tid):
+            raise NotEnoughFunds()
         amt = tokens[tid][0]['token_data'].amount if token_amount is None else token_amount
         spec = self.get_ft_send_spec(None, tid, amt, tokens, dummy=True)
 

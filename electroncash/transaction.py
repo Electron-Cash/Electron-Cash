@@ -704,6 +704,8 @@ class Transaction:
         See `calc_common_sighash` below."""
         try: del self._cached_sighash_tup
         except AttributeError: pass
+        try: del self._cached_sighash_utxos
+        except AttributeError: pass
 
     def calc_common_sighash(self, use_cache=False):
         """ Calculate the common sighash components that are used by

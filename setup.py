@@ -205,7 +205,8 @@ setup(
         ],
         'electroncash_plugins.fusion': [
             '*.svg', '*.png',
-            'protobuf/fusion.proto'
+            'protobuf/fusion.proto',
+            'protobuf/fusion_token.proto'
         ],
         'electroncash_plugins.wizardconnect': [
             '*.png',
