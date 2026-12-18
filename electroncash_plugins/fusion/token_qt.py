@@ -32,7 +32,7 @@ from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QBrush
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMenu, QPushButton, QSizePolicy, QSpinBox, QTreeWidget, QTreeWidgetItem, QVBoxLayout)
+    QMenu, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
 from electroncash.i18n import _, ngettext
 from electroncash_gui.qt.util import ColorScheme
@@ -68,6 +68,36 @@ def _push_button(label, slot, tooltip=None, enabled=True):
     btn.setEnabled(enabled)
     btn.clicked.connect(slot)
     return btn
+
+
+def open_prepare_dialog(plugin, wallet, window, plan, *, parent=None):
+    """Prompt to review `plan`, build the unsigned self-send tx, and open Transaction preview."""
+    if plan is None or window is None or not hasattr(window, 'show_transaction'):
+        return None
+    box = QMessageBox(parent or window)
+    box.setWindowTitle(_("Prepare Coins for CashTokenFusion"))
+    box.setIcon(QMessageBox.Question)
+    box.setText(plan.title)
+    box.setInformativeText(plan.summary + '\n\n' + _("Nothing is signed or broadcast automatically; click Review Transaction to inspect inputs, outputs, and fees."))
+    btn_review = box.addButton(_("Review Transaction..."), QMessageBox.AcceptRole)
+    box.addButton(_("Not Now"), QMessageBox.RejectRole)
+    box.setDefaultButton(btn_review)
+    box.exec_()
+    if box.clickedButton() is not btn_review:
+        return None
+    try:
+        tx = token_wallet.build_coin_preparation_tx(wallet, plugin.config, plan)
+    except Exception as e:
+        QMessageBox.warning(parent or window, _("Prepare Coins for CashTokenFusion"), str(e))
+        return None
+    dlg = window.show_transaction(tx, tx_desc=plan.title)
+    if dlg is not None:
+        try:
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception:
+            pass
+    return dlg
 
 
 def token_autofuse_tooltip():
@@ -183,7 +213,7 @@ class TokenServerBox(RefreshingBox):
         hbox.addWidget(self.btn_check)
         self.btn_default = _push_button(
             _("Default"), self.reset_to_default,
-            _("Restore the default local CashTokenFusion server"))
+            _("Restore the default CashTokenFusion server"))
         hbox.addWidget(self.btn_default)
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
@@ -196,8 +226,6 @@ class TokenServerBox(RefreshingBox):
         parts = [str(port)]
         if ssl:
             parts.append(_('ssl'))
-        if server == token_wallet.test_server():
-            parts.append(_('test'))
         return f'{host} ({", ".join(parts)})'
 
     def _sync_presets(self):
@@ -469,6 +497,19 @@ class TokenWalletBox(RefreshingBox):
             _("Query the CashTokenFusion server for supported token categories"))
         controls.addWidget(self.btn_refresh)
         layout.addLayout(controls)
+
+        prep_row = QHBoxLayout()
+        self.chk_auto_prepare = QCheckBox(_("Allow auto-preparing incompatible coins"))
+        self.chk_auto_prepare.setChecked(token_wallet.get_auto_prepare(wallet))
+        self.chk_auto_prepare.setToolTip(
+            _("When checked, automatically opens the Transaction review dialog when incompatible coins block fusing "
+              "(default off: manual Prepare coins... only). Nothing is ever signed or broadcast automatically."))
+        self.chk_auto_prepare.toggled.connect(self._on_auto_prepare_toggled)
+        prep_row.addWidget(self.chk_auto_prepare)
+        prep_row.addStretch(1)
+        self.btn_prepare = _push_button(_("Prepare coins..."), self._on_prepare_clicked, enabled=False)
+        prep_row.addWidget(self.btn_prepare)
+        layout.addLayout(prep_row)
 
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
@@ -849,10 +890,34 @@ class TokenWalletBox(RefreshingBox):
         if hasattr(self.plugin, 'update_coins_ui'):
             self.plugin.update_coins_ui(self.wallet)
 
+    def _on_auto_prepare_toggled(self, checked):
+        token_wallet.set_auto_prepare(self.wallet, checked)
+        if checked:
+            self.token_fusing._prompted_prep_sig.pop(self.wallet, None)
+
+    def _update_prepare_controls(self):
+        self.chk_auto_prepare.blockSignals(True)
+        self.chk_auto_prepare.setChecked(token_wallet.get_auto_prepare(self.wallet))
+        self.chk_auto_prepare.blockSignals(False)
+        win = self._window()
+        plan = self.token_fusing.plan_coin_preparation(self.wallet, include_optional=True) if (win and hasattr(win, 'show_transaction')) else None
+        self.btn_prepare.setEnabled(plan is not None)
+        self.btn_prepare.setToolTip(plan.summary if plan is not None else _("No coin preparation is needed right now."))
+
+    def _on_prepare_clicked(self):
+        win = self._window()
+        plan = self.token_fusing.plan_coin_preparation(self.wallet, include_optional=True)
+        if not (plan and win):
+            return self._update_prepare_controls()
+        dlg = open_prepare_dialog(self.plugin, self.wallet, win, plan, parent=self.window())
+        if dlg is not None and hasattr(self.plugin, '_token_prep_dialogs'):
+            self.plugin._token_prep_dialogs[self.wallet] = dlg
+
     def sync_status(self):
         self.spin_depth.blockSignals(True)
         self.spin_depth.setValue(token_wallet.get_fuse_depth(self.wallet))
         self.spin_depth.blockSignals(False)
+        self._update_prepare_controls()
         self.status_label.setText(self.status_text())
         scheme = ColorScheme.RED if (self._category_error or self._discovery_error) else ColorScheme.DEFAULT
         self.status_label.setStyleSheet(scheme.as_stylesheet())
@@ -940,18 +1005,15 @@ class TokenWalletBox(RefreshingBox):
         if not to_fuse:
             if any(row.blocked for row in selected.values()):
                 reasons = set().union(*(row.blocked_reasons for row in selected.values()))
-                has_colocated = 'colocated' in reasons
-                has_same_cat = bool(reasons & {'mixed_depth', 'frozen_same_category'})
-                if has_same_cat and not has_colocated:
-                    return _("Token addresses are blocked by mixed fusion depths or a frozen coin of the same "
-                             "category. Same-category fungible coins on one address cannot be split; unfreeze or "
-                             "move them separately, or lower fusion rounds.")
-                if has_colocated and not has_same_cat:
-                    return _("Token addresses are blocked by co-located coins. "
-                             "Freeze unwanted dust, NFTs or other categories to continue fusing.")
-                return _("Token addresses are blocked by co-located coins and mixed depths or frozen same-category "
-                         "coins. Freeze unwanted dust, NFTs or other categories, and unfreeze or move conflicting "
-                         "same-category coins separately.")
+                has_coloc, has_unconf = 'colocated' in reasons, 'unconfirmed_colocated' in reasons
+                has_same = bool(reasons & {'mixed_depth', 'frozen_same_category'})
+                if has_unconf and not (has_coloc or has_same):
+                    return _("A token address has an unconfirmed co-located coin. Wait for 1 confirmation, or use Prepare coins to move the token to a fresh address.")
+                if has_same and not (has_coloc or has_unconf):
+                    return _("Token addresses are blocked by mixed fusion depths or a frozen coin of the same category. Same-category fungible coins on one address cannot be split; unfreeze, lower fusion rounds, or use Prepare coins.")
+                if (has_coloc or has_unconf) and not has_same:
+                    return _("Token addresses are blocked by co-located coins. Freeze unwanted dust, NFTs or other categories, or use Prepare coins to move the token to a fresh address.")
+                return _("Token addresses are blocked by co-located coins and mixed depths or frozen same-category coins. Freeze unwanted coins, unfreeze conflicts, or use Prepare coins.")
             return _("Nothing to fuse: no selected token category has a confirmed unfused coin.")
         state, server_tiers, tier_err = self.token_fusing.server_tiers_info()
         if state == 'ok' and tt.WILDCARD_HEX not in server_tiers:
@@ -963,6 +1025,7 @@ class TokenWalletBox(RefreshingBox):
         viable = {}
         funding_cached = {}
         cached_reasons = set()
+        reason_cat = {}
         for h, coins in to_fuse.items():
             coloc_ops = token_wallet.outpoints(
                 token_wallet.colocated_bch_coins(self.wallet, {c['address'] for c in coins}))
@@ -972,13 +1035,22 @@ class TokenWalletBox(RefreshingBox):
                 viable[h] = coins
             else:
                 cached_reasons.add(cached_reason)
+                reason_cat.setdefault((0, cached_reason), h)
                 if cached_reason == 'need_bch':
                     funding_cached[h] = coins
 
         def _render_diag(req_depth, reason):
+            hex_id = reason_cat.get((req_depth, reason))
+            if reason in ('no_plan', 'no_quantum', 'need_bch', 'too_many_token_coins', 'dusted') and hex_id in to_fuse:
+                _st_d, cat_t_d, cat_mc_d, cat_sp_d = self.token_fusing.server_category_planning(hex_id, with_params=True)
+                _k, detail = self.token_fusing.diagnose_category_issue(
+                    self.wallet, hex_id, to_fuse[hex_id], buckets=buckets, token_tiers=cat_t_d,
+                    max_components=cat_mc_d, server_params=cat_sp_d, reason=reason, req_depth=req_depth)
+                if detail:
+                    return detail
             if reason == 'no_plan':
                 return _("Selected token and BCH coins do not fit any CashTokenFusion output plan offered by the "
-                         "server (try a different BCH coin size or wait for different coins).")
+                         "server (try a different BCH coin size or use Prepare coins).")
             if reason == 'too_many_token_coins':
                 return _("A token address holds more than {max_inputs} fungible token coins of this category; "
                          "consolidate or move them to separate addresses before fusing.").format(
@@ -1035,6 +1107,7 @@ class TokenWalletBox(RefreshingBox):
                 _cf, req_depth, reason = self.token_fusing.bch_funding_status(
                     self.wallet, coins, buckets=buckets, token_tiers=cat_tiers,
                     max_components=cat_max_comp, server_params=cat_srv_params)
+                reason_cat.setdefault((req_depth, reason), h)
                 if reason in reason_rank:
                     diags.append((req_depth, reason))
                 elif reason == 'inconclusive':
@@ -1082,6 +1155,7 @@ class TokenWalletBox(RefreshingBox):
                 if unverified_state is None:
                     unverified_state = st_c
                 continue
+            reason_cat.setdefault((req_depth, reason), h)
             if reason == 'inconclusive':
                 any_inconclusive = True
                 continue

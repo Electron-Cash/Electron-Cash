@@ -77,9 +77,27 @@ class Plugin(FusionPlugin, QObject):
         QObject.__init__(self)  # parentless top-level QObject. We need this type for the signal.
         FusionPlugin.__init__(self, *args, **kwargs) # gives us self.config
         self.widgets = weakref.WeakSet() # widgets we made, that need to be hidden & deleted when plugin is disabled
+        self._token_prep_dialogs = weakref.WeakKeyDictionary()
         self._hide_history_txs = Global(self.config).hide_history_txs
+        self.token_fusing.on_prepare_needed = lambda w, p: do_in_main_thread(self._show_auto_prepare_dialog, w, p)
+
+    def _show_auto_prepare_dialog(self, wallet, plan):
+        if (not self.active or not token_wallet.get_auto_prepare(wallet)
+                or not self.token_fusing.is_autofusing(wallet) or self.token_fusing.live_fusions(wallet)):
+            return
+        existing = self._token_prep_dialogs.get(wallet)
+        try:
+            if existing is not None and not getattr(existing, '_closed', False) and existing.isVisible():
+                return
+        except RuntimeError:
+            pass
+        win = self.window_for_wallet(wallet)
+        dlg = token_qt.open_prepare_dialog(self, wallet, win, plan) if win is not None else None
+        if dlg is not None:
+            self._token_prep_dialogs[wallet] = dlg
 
     def on_close(self):
+        self.token_fusing.on_prepare_needed = None
         super().on_close()
         if not self.gui:  # can happen if is_available() is False
             return

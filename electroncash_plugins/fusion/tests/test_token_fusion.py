@@ -2792,7 +2792,7 @@ class TestWalletSafetyCompactionIdentitiesAndTor(unittest.TestCase):
                             storage=SimpleNamespace(get=lambda k, d=None: [hex_c] if k == token_wallet.CATEGORIES_KEY else d, put=lambda k, v: None),
                             check_password=lambda pw: None, has_password=lambda: True, is_watching_only=lambda: False,
                             is_hardware=lambda: False, can_fully_sign_for_all_addresses=lambda: True)
-        tf_au = token_wallet.TokenFusing(_HashableObj(lock=threading.RLock(), config={}, fusions={}))
+        tf_au = token_wallet.TokenFusing(_HashableObj(lock=threading.RLock(), config={token_wallet.SERVER_KEY: token_wallet.LOCAL_SERVER}, fusions={}))
         tf_au.enable_autofusing(w_au, 'pw')
         snap_g = tf_au._autofuse_gen[w_au]
         tf_au.disable_autofusing(w_au)
@@ -3003,6 +3003,147 @@ class TestWalletSafetyCompactionIdentitiesAndTor(unittest.TestCase):
             plug_d.fusions[f_z] = time.time()
         tf_disc._finish_server_changed(new_server=state_y[0], new_tiers_ver=state_y[1], server_change_seq=state_y[2])
         self.assertEqual(stopped_z, [])
+
+    def test_diagnostics_cooldown_reset_and_coin_preparation(self):
+        import os
+        import tempfile
+        from electroncash import keystore, storage, wallet as ec_wallet
+        from electroncash.simple_config import SimpleConfig
+        from electroncash.transaction import Transaction
+
+        hex_c = token_wallet.category_hex(CATEGORY)
+        bch_tiers, srv = token_server.TOKEN_BCH_TIERS, ('127.0.0.1', 8788, False)
+        tiers_pusd = tuple(make_tier(quantum=q) for q in (10, 100, 1000, 10000, 100000))
+        t_dict, pub0, pub1 = {t.quantum: t for t in tiers_pusd}, gen_keypair()[2], gen_keypair()[2]
+        for bch_pub, bch_val, expected in ((pub0, 2_303_004_112, False), (pub1, 614_152, True)):
+            self.assertEqual(token_client.is_token_coins_structurally_feasible(
+                CATEGORY, {('a1' * 32, 0): (pub0, 657), ('b1' * 32, 0): (bch_pub, bch_val)},
+                {('a1' * 32, 0): 2500}, t_dict, available_tiers=bch_tiers, num_components=23,
+                component_feerate=1000, min_excess_fee=12, max_excess_fee=300_000, practical=True,
+            ), expected)
+
+        tx_seq, ks_dump = [0], keystore.from_seed(
+            'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about', '', False).dump()
+        def _fund(w, addr, sats, amt=0, height=899990, cat=CATEGORY):
+            tx_seq[0] += 1
+            tx = Transaction(Transaction.from_io(
+                [{'type': 'p2pkh', 'prevout_hash': f'{tx_seq[0]:064x}', 'prevout_n': 0, 'sequence': 0xffffffff, 'scriptSig': '00'}],
+                [(0, addr, sats)], token_datas=[tt.fungible(cat, amt) if amt else None]).serialize())
+            w.receive_tx_callback(tx.txid(), tx, height)
+            w._history.setdefault(addr, []).append((tx.txid(), height))
+            if height > 0:
+                w.verified_tx[tx.txid()] = (height, 1700000000 + tx_seq[0], 0)
+
+        def _make_wallet(tmp_dir, name, spec):
+            st = storage.WalletStorage(os.path.join(tmp_dir, name))
+            st.put('keystore', ks_dump)
+            st.put('wallet_type', 'standard')
+            w = ec_wallet.Standard_Wallet(st)
+            w.synchronize()
+            w.network = SimpleNamespace(get_local_height=lambda: 900000, is_connected=lambda: True,
+                                        callback_listener_count=lambda *a: 0, suggest_locktime=lambda: 0)
+            w.up_to_date = True
+            addrs = w.get_receiving_addresses()
+            for item in spec:
+                _fund(w, addrs[item[0]], item[1], item[2], item[3] if len(item) > 3 else 899990, item[4] if len(item) > 4 else CATEGORY)
+            return w
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg = SimpleConfig({'electron_cash_path': tmp_dir})
+            plug = SimpleNamespace(lock=threading.RLock(), fusions={}, config=cfg,
+                                   is_fuz_coin=lambda *a, **kw: False, is_fuz_address=lambda *a, **kw: False,
+                                   get_coin_fuz_count=lambda *a, **kw: 0, update_coins_ui=lambda w: None)
+            tf = token_wallet.TokenFusing(plug)
+            tf.set_server(*srv)
+            tf.update_server_tiers(srv, token_wallet.get_current_genesis_hash(), {hex_c: tiers_pusd},
+                                   params_key=(23, 1000, 12, 300_000, bch_tiers))
+
+            cases = [
+                ('w1', [(0, 657, 2500), (0, 2_303_004_112, 0)], 'separate_colocated', 2500, False, None),
+                ('w2', [(0, 657, 2500), (1, 1_500_000_000, 0)], 'split_bch', 0, False, None),
+                ('w3', [(0, 5000, 2500), (1, 200_000, 0)], 'normalize_tokens', 2500, False, 200_000),
+                ('w4', [(0, 1000, 12_000_000), (1, 200_000, 0)], 'split_tokens', 12_000_000, False, None),
+                ('w5', [(0, 800, 500), (0, 800, 600), (0, 800, 700), (1, 200_000, 0)], 'consolidate_tokens', 1800, False, None),
+                ('w6', [(0, 800, 2500)] + [(i + 1, 10_000, 0) for i in range(16)], 'consolidate_bch', 0, False, None),
+                ('w7', [(0, 800, 2500), (1, 50_000_000, 0)], 'optimize_bch', 0, True, None),
+                ('w8', [(0, 657, 2500), (1, 614_152, 0), (0, 1000, 50, 899990, OTHER_CATEGORY)], 'separate_blocked', 2500, False, 1000),
+                ('w9', [(0, 657, 2500), (1, 614_152, 0, 0), (0, 40_000_000, 0, 0)], 'separate_blocked', 2500, True, 40_000_000),
+                ('w10', [(0, 5000, 2500, 0)], 'normalize_tokens', 2500, True, None),
+                ('w11', [(0, 657, 2500), (1, 1_500_000_000, 0, 0)], 'split_bch', 0, True, 657),
+            ]
+            wallets = {}
+            for name, spec, kind, tok_sum, opt, no_val in cases:
+                w = wallets[name] = _make_wallet(tmp_dir, name, spec)
+                tf.add_wallet(w, None)
+                token_wallet.set_categories(w, [hex_c])
+                if opt:
+                    self.assertIsNone(tf.plan_coin_preparation(w, include_optional=False))
+                plan = tf.plan_coin_preparation(w, include_optional=opt)
+                self.assertEqual((plan.kind, plan.required), (kind, not opt))
+                tx = token_wallet.build_coin_preparation_tx(w, cfg, plan)
+                self.assertEqual(sum(td.amount for td in tx.token_datas() if td is not None), tok_sum)
+                self.assertTrue(all(w.is_mine(a) for _t, a, _v in tx.outputs()) and tx.get_fee() > 0)
+                if no_val is not None:
+                    self.assertNotIn(no_val, [inp['value'] for inp in tx.inputs()])
+                if kind == 'separate_colocated':
+                    self.assertIn('Freeze Coin', plan.summary)
+                elif kind == 'split_tokens':
+                    self.assertTrue(all(td.amount <= 7_500_000 for td in tx.token_datas() if td is not None))
+
+            # Global confirmed_only=True disables 0-conf preparation fail-closed.
+            cfg.set_key('confirmed_only', True, save=False)
+            try:
+                self.assertIsNone(tf.plan_coin_preparation(wallets['w11'], include_optional=True))
+                with self.assertRaisesRegex(ValueError, 'no longer spendable'):
+                    token_wallet.build_coin_preparation_tx(wallets['w11'], cfg, plan)
+            finally:
+                cfg.set_key('confirmed_only', False, save=False)
+
+            # Depth-0 unplannable co-located 23.03 BCH + 10 external BCH coins skips 23.03 BCH,
+            # passes coin safety revalidation, and still rejects any newly arrived coin; without external BCH it diagnoses 23.03 BCH.
+            w_ext = _make_wallet(tmp_dir, 'w_ext', [(0, 657, 2500), (0, 2_303_004_112, 0)]
+                                 + [(i + 1, 614_152 + i * 1_000_000, 0) for i in range(10)])
+            tf.add_wallet(w_ext, None)
+            token_wallet.set_categories(w_ext, [hex_c])
+            self.assertEqual(tf.bch_funding_status(
+                w_ext, tf.unfused_token_coins(w_ext, CATEGORY), token_tiers=t_dict,
+                max_components=23, server_params=(bch_tiers, 1000, 12, 300_000)), (True, 0, ''))
+            picked_ext, f_ext = [], object.__new__(token_client.TokenFusion)
+            f_ext.__dict__.update(category=CATEGORY, num_components=23, component_feerate=1000, min_excess_fee=12,
+                                  max_excess_fee=300_000, available_tiers=bch_tiers, _tiers_ver_at_greet=tf.tiers_version(),
+                                  source_wallet_info={}, token_amounts={}, print_error=lambda *a: None)
+            f_ext.add_coins_from_wallet = lambda w, pw, cs: (
+                picked_ext.extend(cs),
+                f_ext.token_amounts.update(((c['prevout_hash'], c['prevout_n']), c['token_data'].amount) for c in cs if c.get('token_data')),
+                f_ext.source_wallet_info.__setitem__(w, ({f"{c['prevout_hash']}:{c['prevout_n']}" for c in cs}, set(), set())),
+            )
+            tf.chooser(w_ext, None, CATEGORY)(f_ext, t_dict)
+            self.assertNotIn(2_303_004_112, [c['value'] for c in picked_ext])
+            self.assertEqual(len(f_ext._selection_provenance['allowed_coloc_bch']), 1)
+            f_ext._check_extra_coins_locked(w_ext, f_ext.source_wallet_info[w_ext][0], set())
+            _fund(w_ext, w_ext.get_receiving_addresses()[0], 1000)
+            with self.assertRaisesRegex(FusionError, 'new co-located coin'):
+                f_ext._check_extra_coins_locked(w_ext, f_ext.source_wallet_info[w_ext][0], set())
+            with self.assertRaisesRegex(FusionError, r'No outputs available.*23\.03004112 BCH'):
+                tf.chooser(wallets['w1'], None, CATEGORY)(f_ext, t_dict)
+
+            # Cooldown reset on coin change (after AUTO_COIN_CHANGE_FLOOR) and on enable_autofusing.
+            w7, now, started = wallets['w7'], [1000.0], []
+            tf.clock, orig_start = (lambda: now[0]), tf.start_fusion
+            tf.enable_autofusing(w7, None)
+            tf.start_fusion = lambda wal, pw, cat, **kw: started.append(cat)
+            try:
+                tf.run()
+                now[0] += token_wallet.AUTO_COIN_CHANGE_FLOOR + 5.0
+                tf.run()
+                self.assertEqual(len(started), 1)
+                _fund(w7, w7.get_receiving_addresses()[10], 300_000, height=899995)
+                tf.run()
+                tf.enable_autofusing(w7, None)
+                tf.run()
+                self.assertEqual(len(started), 3)
+            finally:
+                tf.start_fusion = orig_start
 
 
 if __name__ == '__main__':

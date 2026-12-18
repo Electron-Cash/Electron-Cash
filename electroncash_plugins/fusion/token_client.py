@@ -259,13 +259,24 @@ def plannable_token_tiers(token_tiers, min_excess_fee, max_excess_fee):
     }
 
 
+def practical_max_plain_bch(available_tiers, max_plain_outputs, offset_per_output):
+    """Practical plain-BCH budget (sats) reliably absorbable by `random_outputs_for_tier`."""
+    pos = [s for s in available_tiers if s > 0]
+    if not pos or max_plain_outputs < 1:
+        return 0
+    k = max_plain_outputs + 1
+    return int((k + 3.5 * math.sqrt(k)) * max(pos)) + k * offset_per_output
+
+
 def _token_tier_structural_feasibility(category, coins, token_amounts, token_tier, *,
                                        available_tiers, num_components, component_feerate,
-                                       min_excess_fee, max_excess_fee):
+                                       min_excess_fee, max_excess_fee, practical=False):
     """Deterministically evaluate structural feasibility for `(coins, token_amounts)` under `token_tier`.
 
     Returns a dict of precomputed bounds & `viable_counts` when structurally feasible, or `None`
     when deterministically impossible regardless of random token splits or fee/output draws.
+    When `practical=True`, replaces the 53-bit extreme-tail upper bound with `practical_max_plain_bch`
+    so unabsorbable multi-BCH inputs are immediately classified as infeasible for UI and retry logic.
     """
     feerate = component_feerate
     token_coins = [(coins[outpoint][1], amount) for outpoint, amount in token_amounts.items()]
@@ -350,8 +361,11 @@ def _token_tier_structural_feasibility(category, coins, token_amounts, token_tie
         # yield cumsum[-1] == 0 -> ZeroDivisionError) and strict absorption in <= max_plain_n + 1 draws.
         feasible_tier = any(
             max_avail_n >= min_plain_n * offset_per_output + min_pos_draw
-            and (min_avail_n_no_fuzz - fuzz_max) < (max_plain_n + 1) * (max_draw + offset_per_output)
-            for _scale, fuzz_max, max_draw, min_pos_draw in tier_bounds
+            and (min_avail_n_no_fuzz - fuzz_max) < (
+                practical_max_plain_bch((scale,), max_plain_n, offset_per_output)
+                if practical else (max_plain_n + 1) * (max_draw + offset_per_output)
+            )
+            for scale, fuzz_max, max_draw, min_pos_draw in tier_bounds
         )
         if not feasible_tier:
             continue
@@ -381,7 +395,7 @@ def _token_tier_structural_feasibility(category, coins, token_amounts, token_tie
 
 def is_token_tier_structurally_feasible(category, coins, token_amounts, token_tier, *,
                                         available_tiers, num_components, component_feerate,
-                                        min_excess_fee, max_excess_fee):
+                                        min_excess_fee, max_excess_fee, practical=False):
     """True iff `(coins, token_amounts)` has a structurally viable output plan under `token_tier`."""
     return _token_tier_structural_feasibility(
         category, coins, token_amounts, token_tier,
@@ -390,12 +404,13 @@ def is_token_tier_structurally_feasible(category, coins, token_amounts, token_ti
         component_feerate=component_feerate,
         min_excess_fee=min_excess_fee,
         max_excess_fee=max_excess_fee,
+        practical=practical,
     ) is not None
 
 
 def is_token_coins_structurally_feasible(category, coins, token_amounts, token_tiers, *,
                                          available_tiers, num_components, component_feerate,
-                                         min_excess_fee, max_excess_fee):
+                                         min_excess_fee, max_excess_fee, practical=False):
     """True iff `(coins, token_amounts)` is structurally feasible for at least one eligible tier in `token_tiers`."""
     if not token_amounts or len(token_amounts) > tt.MAX_OWN_TOKEN_INPUTS or not available_tiers:
         return False
@@ -415,6 +430,7 @@ def is_token_coins_structurally_feasible(category, coins, token_amounts, token_t
             component_feerate=component_feerate,
             min_excess_fee=min_excess_fee,
             max_excess_fee=max_excess_fee,
+            practical=practical,
         ):
             return True
     return False
@@ -771,6 +787,8 @@ class TokenFusion(Fusion):
                           if (is_immature_cb is not None and hasattr(wallet, 'get_local_height')) else None)
         fuse_cb = bool(Conf(wallet).autofuse_coinbase) if hasattr(wallet, 'storage') else False
 
+        allowed_coloc = (prov.get('allowed_coloc_bch', frozenset())
+                         if (prov is not None and prov.get('wallet') is wallet) else frozenset())
         for addr in token_addrs:
             for u in wallet.get_addr_utxo(addr).values():
                 u_str = f"{u['prevout_hash']}:{u['prevout_n']}"
@@ -782,6 +800,11 @@ class TokenFusion(Fusion):
                             raise FusionError(f"ineligible coinbase on token input address: {u_str}")
                     continue
                 td = u.get('token_data')
+                if u_str in allowed_coloc:
+                    if (td is not None or u.get('slp_token') or u.get('height', 0) <= 0
+                            or (u['prevout_hash'], u['prevout_n']) in identities):
+                        raise FusionError(f"unexpected change to skipped co-located coin: {u_str}")
+                    continue
                 if u.get('is_frozen_coin'):
                     # Frozen dust, NFTs, and foreign tokens may stay behind, but a frozen
                     # same-category fungible coin breaks atomic same-category address grouping.
@@ -844,6 +867,8 @@ class TokenFusion(Fusion):
                 live_depth = next(iter(tok_depths))
                 if live_depth >= target:
                     raise FusionError('selected token coins already reached target fusion depth')
+                if live_depth > 0 and allowed_coloc:
+                    raise FusionError('skipped co-located BCH not allowed above depth 0')
                 if not tf._at_depth(wallet, live_bch_coins, live_depth):
                     raise FusionError('companion BCH depth no longer matches token fusion depth')
                 live_fuz_txids = tf.fusion_txids_for(wallet, live_tok_coins)

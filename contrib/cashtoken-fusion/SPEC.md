@@ -2,13 +2,27 @@
 
 Protocol specification and privacy summary for fusing fungible CashTokens of
 one category inside a CashFusion round (`alpha13-token1`), alongside Electron
-Cash's `alpha13` BCH CashFusion. See [README.md](README.md) for usage and tests.
+Cash's `alpha13` BCH CashFusion. See [README.md](README.md) for a plain-English
+user guide, server setup, and tests.
+
+## Terminology
+
+- **Token category (`category`):** 32-byte CashToken category ID (wire order in
+  protobufs; reversed hex in UI). Fungible-only (`HasAmount`, no NFT).
+- **Quantum (`q`):** Positive **token amount** in raw base units (not BCH).
+  Fused outputs carry `m * q` (`1 <= m <= max_units`); leftovers below `q` stay
+  Unfused.
+- **BCH tier (`tier`):** Satoshi scale governing companion plain-BCH outputs.
+- **Companion BCH:** Separate plain-BCH input(s) covering fees, fixed token
+  `output_value` sats (default `1,000`), and plain-BCH outputs. Token inputs
+  carry `[min_input_value, max_input_value]` sats (default `650`-`1,500`).
+- **Pool:** Waiting room keyed by `(tier, category, q)`.
 
 ## Round flow
 
 A pool pairs a BCH tier with one fungible token category at one quantum
 `q`. The operator can list categories explicitly or use a wildcard. NFTs
-cannot be represented. Clients bring plain BCH alongside the tokens.
+cannot be represented. Clients bring companion plain BCH alongside the tokens.
 
 1. The server advertises `token_tiers` in `ServerHello`. For token rounds, the
    client registers for BCH tiers, one concrete token category

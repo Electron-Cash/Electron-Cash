@@ -24,6 +24,7 @@
 # SOFTWARE.
 """Wallet integration and lifecycle manager (`TokenFusing`) for CashTokenFusion."""
 
+from collections import namedtuple
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 import json
@@ -39,7 +40,8 @@ from electroncash import Transaction, networks, token
 from electroncash.address import Address
 from electroncash.bitcoin import TYPE_ADDRESS, TYPE_SCRIPT
 from electroncash.i18n import _
-from electroncash.util import InvalidPassword, PrintError
+from electroncash.util import InvalidPassword, PrintError, format_satoshis_plain
+from electroncash.wallet import calc_dust
 
 from . import fusion_token_pb2 as token_pb
 from . import token_client
@@ -57,21 +59,25 @@ BCH_MAX = 400000
 MAX_BCH_COINS = 7
 MAX_TOKEN_CONFIG_BYTES = 1024 * 1024  # 1 MiB cap on local server tokens.json config files
 AUTO_INTERVAL = 300.0
+AUTO_COIN_CHANGE_FLOOR = 10.0
 TOKEN_INACTIVE_TIMEOUT = 1800
 NOTHING_FITS_INTERVAL = 6 * 3600.0
 SERVER_TIERS_TTL = 300.0
 SERVER_TIERS_ERROR_TTL = 30.0
+PREPARE_BCH_TARGET = 300000             # 0.003 BCH: fits [150k, 400k] and hits 10k/33k/100k tiers
+PREPARE_BCH_OPTIMIZE_THRESHOLD = 1000000  # 0.01 BCH: offer optional uniformization above this
 TOKEN_TIER_DEFAULTS = dict(max_units=20, output_value=1000, min_token_inputs=6, min_fused_outputs=12,
                            min_input_value=650, max_input_value=1500)
 
-DEFAULT_SERVER = ('localhost', 8788, False)
-TEST_MAINNET_SERVER = ('tokenfusion.pat.mn', 8789, True)
-TEST_CHIPNET_SERVER = ('chipnet-tokenfusion.pat.mn', 8790, True)
+MAINNET_SERVER = ('tokenfusion.pat.mn', 8789, True)
+CHIPNET_SERVER = ('chipnet-tokenfusion.pat.mn', 8790, True)
+LOCAL_SERVER = ('localhost', 8788, False)
 
 SERVER_KEY = 'cashfusion_token_server'
 AUTOFUSE_KEY = 'cashfusion_token_autofuse'
 CATEGORIES_KEY = 'cashfusion_token_categories'
 FUSE_DEPTH_KEY = 'cashfusion_token_fuse_depth'
+AUTO_PREPARE_KEY = 'cashfusion_token_auto_prepare'
 DEFAULT_FUSE_DEPTH = 1
 MAX_FUSE_DEPTH = 10
 _UNSET = object()
@@ -83,24 +89,17 @@ is_local_host = tt.is_local_host
 
 
 def default_server():
-    return DEFAULT_SERVER
-
-
-def test_server():
     if networks.net is networks.MainNet:
-        return TEST_MAINNET_SERVER
+        return MAINNET_SERVER
     if networks.net is networks.ChipNet:
-        return TEST_CHIPNET_SERVER
-    return None
+        return CHIPNET_SERVER
+    return LOCAL_SERVER
 
 
 def server_list():
-    """Preset servers for the active network: local default, then optional test server."""
-    servers = [DEFAULT_SERVER]
-    test = test_server()
-    if test is not None:
-        servers.append(test)
-    return servers
+    """Preset servers for the active network: default first, followed by localhost."""
+    default = default_server()
+    return [default] if default == LOCAL_SERVER else [default, LOCAL_SERVER]
 
 
 def get_server(config):
@@ -178,6 +177,20 @@ def set_fuse_depth(wallet, depth):
     lock = getattr(wallet, 'lock', None)
     with (lock if lock is not None else nullcontext()):
         wallet.storage.put(FUSE_DEPTH_KEY, max(1, min(MAX_FUSE_DEPTH, depth)))
+
+
+def get_auto_prepare(wallet):
+    return bool(wallet.storage.get(AUTO_PREPARE_KEY, False))
+
+
+def set_auto_prepare(wallet, enabled):
+    lock = getattr(wallet, 'lock', None)
+    with (lock if lock is not None else nullcontext()):
+        wallet.storage.put(AUTO_PREPARE_KEY, bool(enabled))
+
+
+def format_bch(sats):
+    return f"{format_satoshis_plain(sats)} BCH"
 
 
 # --- coins & selection
@@ -490,8 +503,8 @@ def identity_outpoints(wallet):
         return identities
 
 
-def _is_coin_spendable(wallet, coin, identities, mempool_height, fuse_cb):
-    return (coin.get('height', 0) > 0 and not coin.get('slp_token')
+def _is_coin_spendable(wallet, coin, identities, mempool_height, fuse_cb, *, allow_unconfirmed=False):
+    return ((allow_unconfirmed or coin.get('height', 0) > 0) and not coin.get('slp_token')
             and (coin['prevout_hash'], coin['prevout_n']) not in identities
             and (not coin.get('coinbase')
                  or (fuse_cb and not wallet.is_coinbase_height_immature(coin['height'], mempool_height))))
@@ -522,7 +535,10 @@ def _token_groups(wallet, category=None):
                         reasons.add('frozen_same_category')
                 elif (not _is_coin_spendable(wallet, coin, identities, mempool_height, fuse_cb)
                       or (td is not None and not is_fungible_only(coin, cat))):
-                    reasons.add('colocated')
+                    is_unconf = (coin.get('height', 0) <= 0 and not coin.get('slp_token')
+                                 and (coin['prevout_hash'], coin['prevout_n']) not in identities
+                                 and (td is None or is_fungible_only(coin, cat)))
+                    reasons.add('unconfirmed_colocated' if is_unconf else 'colocated')
             yield group, reasons
 
 
@@ -539,6 +555,75 @@ class TokenBalance:
     unfused: list = field(default_factory=list)
     blocked: bool = False
     blocked_reasons: set = field(default_factory=set)
+    blocked_coins: list = field(default_factory=list)
+
+
+CoinPrepPlan = namedtuple('CoinPrepPlan', 'kind required state_sig title summary inputs token_outputs bch_outputs')
+
+
+def _is_valid_ft(td):
+    return td is not None and td.bitfield == token.Structure.HasAmount and 1 <= td.amount <= tt.MAX_TOKEN_AMOUNT
+
+
+def build_coin_preparation_tx(wallet, config, plan):
+    """Build and verify an unsigned self-send Transaction for `plan`."""
+    if not (can_fuse_from(wallet) and can_fuse_to(wallet)) or not plan.inputs:
+        raise ValueError(_("Cannot build CashTokenFusion preparation transaction."))
+    with wallet.lock:
+        ids, mem_h = identity_outpoints(wallet), wallet.get_local_height() + 1
+        allow_u = not (config is not None and config.get('confirmed_only', False))
+        from .conf import Conf
+        fuse_cb = Conf(wallet).autofuse_coinbase
+        live_by_op, in_tok = {}, {}
+        for coin in plan.inputs:
+            op = (coin['prevout_hash'], coin['prevout_n'])
+            if op in live_by_op:
+                continue
+            addr = coin['address']
+            live = None if addr in wallet.frozen_addresses else wallet.get_addr_utxo(addr).get(f"{op[0]}:{op[1]}")
+            if not live or live.get('is_frozen_coin') or not _is_coin_spendable(wallet, live, ids, mem_h, fuse_cb, allow_unconfirmed=allow_u):
+                raise ValueError(_("A selected coin is no longer spendable."))
+            td = live.get('token_data')
+            if td is not None:
+                if not _is_valid_ft(td):
+                    raise ValueError(_("Coin preparation cannot touch NFTs or invalid tokens."))
+                in_tok[td.id] = in_tok.get(td.id, 0) + td.amount
+            live_by_op[op] = dict(live)
+
+        live_inputs = list(live_by_op.values())
+        need, in_addrs, fresh = len(plan.token_outputs) + len(plan.bch_outputs) + 1, {c['address'] for c in live_inputs}, []
+        for _i in range(16):
+            more = [] if len(fresh) >= need else wallet.reserve_change_addresses(need - len(fresh), temporary=True)
+            if not more:
+                break
+            fresh.extend(a for a in more if a not in wallet.frozen_addresses and a not in in_addrs)
+        if len(fresh) < need or any(not _is_valid_ft(td) for td, _s in plan.token_outputs):
+            raise ValueError(_("Cannot allocate outputs for coin preparation."))
+
+        addrs = iter(fresh)
+        outputs = [(TYPE_ADDRESS, next(addrs), int(s)) for _td, s in plan.token_outputs] + [(TYPE_ADDRESS, next(addrs), int(s)) for s in plan.bch_outputs]
+        i_chg, chg_addr = len(outputs), next(addrs)
+        outputs.append((TYPE_ADDRESS, chg_addr, '!'))
+        token_datas = [td for td, _s in plan.token_outputs] + [None] * (len(plan.bch_outputs) + 1)
+
+        fee_fn = config.estimate_fee if (config is not None and config.fee_per_kb() is not None) else (lambda sz: max(int(sz), 250))
+        tx = wallet.make_unsigned_transaction(live_inputs, outputs, config, fixed_fee=fee_fn, token_datas=token_datas, bip69_sort=False)
+        if tx._outputs and tx._outputs[i_chg][1] == chg_addr and tx._outputs[i_chg][2] < calc_dust(chg_addr, None):
+            if tx._outputs[i_chg][2] + tx.get_fee() > max(2000, tx.estimated_size() * 50):
+                raise ValueError(_("Preparation transaction change is below dust with excessive fee."))
+            del tx._outputs[i_chg], tx._token_datas[i_chg]
+            tx.invalidate_common_sighash_cache()
+
+        tx.BIP69_sort()
+        tx_outs, tx_tds, out_tok = tx.outputs(), tx.token_datas(), {}
+        for (otype, addr, val), td in zip(tx_outs, tx_tds):
+            if otype != TYPE_ADDRESS or not isinstance(addr, Address) or not wallet.is_mine(addr) or val < calc_dust(addr, td) or (td is not None and not _is_valid_ft(td)):
+                raise RuntimeError('Coin preparation produced an unsafe output.')
+            if td is not None:
+                out_tok[td.id] = out_tok.get(td.id, 0) + td.amount
+        if not tx_outs or len(tx_outs) != len(tx_tds) or in_tok != out_tok or not 0 < tx.get_fee() <= max(5000, tx.estimated_size() * 50):
+            raise RuntimeError('Coin preparation verification failed.')
+        return tx
 
 
 def colocated_bch_coins(wallet, addresses):
@@ -1192,6 +1277,9 @@ class TokenFusing(PrintError):
         self.autofusing_wallets = weakref.WeakKeyDictionary()   # wallet -> password (plugin.lock)
         self._autofuse_gen = weakref.WeakKeyDictionary()        # wallet -> monotonic registration generation (plugin.lock)
         self.next_auto = weakref.WeakKeyDictionary()            # wallet -> {hex_id: earliest_time}
+        self._last_auto_sig = weakref.WeakKeyDictionary()       # wallet -> {hex_id: (started_at, coin_sig)}
+        self._prompted_prep_sig = weakref.WeakKeyDictionary()   # wallet -> last auto-prompted CoinPrepPlan.state_sig
+        self.on_prepare_needed = None                           # optional callback(wallet, plan) registered by GUI
         self.nothing_fits = weakref.WeakKeyDictionary()         # wallet -> {hex_id: (until, unfused_ops, bch_ops, tiers_ver)}
         self.server = None
         self._draining_servers = []   # [(server, set(controllers), set(coverts))] still exiting after stop_server()
@@ -1619,6 +1707,8 @@ class TokenFusing(PrintError):
             with self.plugin.lock:
                 self._autofuse_gen[wallet] = self._autofuse_gen.get(wallet, 0) + 1
                 self.autofusing_wallets[wallet] = password
+            self.next_auto.pop(wallet, None)
+            self._last_auto_sig.pop(wallet, None)
             wallet.storage.put(AUTOFUSE_KEY, True)
 
     def disable_autofusing(self, wallet):
@@ -1707,21 +1797,23 @@ class TokenFusing(PrintError):
                 row.amount += sum(c['token_data'].amount for c in group)
                 row.count += len(group)
                 if reasons:
-                    has_blocked_unfused = any(
-                        c['height'] > 0 and not c['is_frozen_coin']
+                    blocked_unfused = [
+                        c for c in group
+                        if c['height'] > 0 and not c['is_frozen_coin']
                         and c['address'] not in wallet.frozen_addresses
                         and not self.plugin.is_fuz_coin(wallet, c, require_depth=target - 1)
-                        for c in group
-                    )
-                    if has_blocked_unfused:
+                    ]
+                    if blocked_unfused:
                         row.blocked = True
                         row.blocked_reasons.update(reasons - {'frozen_address'})
+                        row.blocked_coins.extend(c for c in blocked_unfused if self._coin_depth(wallet, c, target) == 0)
                     continue
                 # Only spend a whole address at a single depth, even when one coin has reached the target.
                 depths = {self._coin_depth(wallet, c, target) for c in group}
                 if len(depths) > 1:
                     row.blocked = True
                     row.blocked_reasons.add('mixed_depth')
+                    row.blocked_coins.extend(c for c in group if self._coin_depth(wallet, c, target) == 0)
                 elif target not in depths:
                     row.unfused.extend(group)
         return totals
@@ -2057,21 +2149,28 @@ class TokenFusing(PrintError):
                             component_feerate=comp_fr,
                             min_excess_fee=min_ef,
                             max_excess_fee=max_ef,
+                            practical=True,
                         )
                 else:
                     _plan_ok = None
 
-                def _pick(sub_usable, exh):
-                    return choose_bch_coins(
-                        sub_usable, lambda _a: 0, None, max_coins=max_bch,
-                        seed_coins=seed, avoid_txids=avoid, strict_avoid=True,
-                        max_extra_dups=max_extra_dups, exhausted_out=exh,
+                def _run(s, mb, md):
+                    return self._search_funded_bch_plan(
+                        wallet, cand_group, s, mb, md, usable, avoid, avoid,
+                        lambda su, exh: choose_bch_coins(
+                            su, lambda _a: 0, None, max_coins=mb, seed_coins=s,
+                            avoid_txids=avoid, strict_avoid=True, max_extra_dups=md, exhausted_out=exh),
+                        _plan_ok, pubkey_cache,
                     )
 
-                picked, had_funded, pruned = self._search_funded_bch_plan(
-                    wallet, cand_group, seed, max_bch, max_extra_dups, usable,
-                    avoid, avoid, _pick, _plan_ok, pubkey_cache,
-                )
+                picked, had_funded, pruned = _run(seed, max_bch, max_extra_dups)
+                # On depth-0 addresses, if atomic co-located BCH is unplannable (e.g. > max server tier),
+                # fall back to leaving it untouched and funding from eligible external BCH.
+                if not picked and depth == 0 and seed and had_funded:
+                    lim0 = _group_funding_limits(cand_group, {}, token_tiers=token_tiers, max_components=max_components)
+                    if lim0 is not None:
+                        picked, _hf0, pruned0 = _run([], lim0[1], lim0[2])
+                        pruned = pruned or pruned0
                 if picked:
                     return True
                 if pruned:
@@ -2165,6 +2264,250 @@ class TokenFusing(PrintError):
                 diag_depth, diag_reason = min(diags, key=lambda d: (d[0], reason_rank[d[1]]))
                 return False, diag_depth, diag_reason
             return False, min_depth, 'need_bch'
+
+    @staticmethod
+    def _practical_bch_cap(server_params, max_components=MAX_COMPONENTS):
+        pos = [t for t in server_params[0] if t > 0] if (server_params and len(server_params) >= 4 and server_params[0]) else []
+        if not pos:
+            return 0, 0
+        off = token_client.Protocol.MIN_OUTPUT + token_client.component_fee(34, server_params[1])
+        return token_client.practical_max_plain_bch(pos, max(MIN_PLAIN_OUTPUTS, min(max_components, MAX_COMPONENTS) - 4), off), max(pos)
+
+    @staticmethod
+    def _plain_bch(wallet):
+        if not hasattr(wallet, 'get_utxos'):
+            return [], 0, []
+        ids, tmp = identity_outpoints(wallet), getattr(wallet, 'frozen_coins_tmp', ())
+        from .conf import Conf
+        cb = bool(Conf(wallet).autofuse_coinbase) if hasattr(wallet, 'storage') else False
+        unconf, tmp_v, conf = [], 0, []
+        for c in wallet.get_utxos(mature=True, exclude_slp=True, exclude_tokens=True):
+            if c['address'] in wallet.frozen_addresses or (c['prevout_hash'], c['prevout_n']) in ids or (c.get('coinbase') and not cb):
+                continue
+            if not c.get('is_frozen_coin'):
+                (unconf if c.get('height', 0) <= 0 else conf).append(c)
+            elif c.get('height', 0) > 0 and f"{c['prevout_hash']}:{c['prevout_n']}" in tmp:
+                tmp_v += c['value']
+        return unconf, tmp_v, conf
+
+    @staticmethod
+    def _pick_prep_tier(tiers_dict, amount):
+        fit = {q: t for q, t in tiers_dict.items() if t.quantum <= amount <= t.quantum * tt.max_safe_units(t)}
+        return fit[(token_client.choose_quanta([amount], fit) or sorted(fit))[0]] if fit else None
+
+    def diagnose_category_issue(self, wallet, hex_id, unfused_coins, buckets=None, *,
+                                token_tiers=None, max_components=MAX_COMPONENTS, server_params=None,
+                                reason='', req_depth=0, _with_ctx=False):
+        """Classify why `unfused_coins` cannot fuse; return `(kind, msg)` (or `(kind, msg, ctx)`)."""
+        with wallet.lock:
+            buckets = self.bch_buckets(wallet) if buckets is None else buckets
+            cap, max_tier = self._practical_bch_cap(server_params, max_components)
+            by_depth, colocated, _md, dusted_groups, _cd = self._funding_groups(wallet, unfused_coins)
+            res = (reason or 'unknown', '', None)
+
+            if reason == 'no_plan':
+                elig = [(d, g, sum(c['value'] for c in colocated.get(g[0]['address'], ())))
+                        for d, gs in by_depth.items() for g in gs if _group_tier_eligible(g, token_tiers)]
+                ext = sorted((cs for _a, cs in self.bch_buckets(wallet, req_depth, buckets)
+                              if sum(c['value'] for c in cs) >= bch_needed(1)), key=lambda cs: sum(c['value'] for c in cs))
+                if cap and elig and all(v >= cap for _d, _g, v in elig):
+                    d0 = next((g for d, g, _v in elig if d == 0), None)
+                    res = ('colocated_bch_too_large', _(
+                        "A {bch} coin shares the token address and is too large for this server's max BCH tier ({tier}). "
+                        "Freeze that BCH coin in the Coins tab, or use Prepare coins."
+                    ).format(bch=format_bch(min(v for _d, _g, v in elig)), tier=format_bch(max_tier)),
+                        (d0, colocated.get(d0[0]['address'], ())) if d0 else None)
+                elif cap and ext and sum(c['value'] for c in ext[0]) >= cap:
+                    res = ('bch_too_large', _(
+                        "Smallest companion BCH coin ({bch}) is too large for this server's max BCH tier ({tier}). "
+                        "Use Prepare coins to split a {target} funding coin."
+                    ).format(bch=format_bch(sum(c['value'] for c in ext[0])), tier=format_bch(max_tier),
+                             target=format_bch(PREPARE_BCH_TARGET)), list(ext[0]) if req_depth == 0 else None)
+                else:
+                    res = ('no_plan', _("Selected coins do not fit any output plan offered by the server (try Prepare coins)."), None)
+            elif reason == 'no_quantum' and token_tiers:
+                ts = list(token_tiers.values())
+                min_q, max_cap, target_d = min(t.quantum for t in ts), max(t.quantum * tt.max_safe_units(t) for t in ts), get_fuse_depth(wallet)
+                bad, big, too_small = [], [], False
+                for c in unfused_coins:
+                    amt, sats, d0 = c['token_data'].amount, c['value'], self._coin_depth(wallet, c, target_d) == 0
+                    if amt < min_q:
+                        too_small = True
+                    elif amt > max_cap:
+                        big.append((d0, c))
+                    else:
+                        t_sel = self._pick_prep_tier(token_tiers, amt)
+                        if t_sel and not any(t.min_input_value <= sats <= t.max_input_value for t in ts if t.quantum <= amt <= t.quantum * tt.max_safe_units(t)):
+                            bad.append((d0, sats, t_sel, c))
+                if bad:
+                    _d0, sats, t0, _c = bad[0]
+                    res = ('token_sats_out_of_range', _(
+                        "Token coin carries {sats} sats, outside this server's {lo}-{hi} sat range. Use Prepare coins to normalize it to {out} sats."
+                    ).format(sats=sats, lo=t0.min_input_value, hi=t0.max_input_value, out=t0.output_value), [c for d0, _s, _t, c in bad if d0][:5] or None)
+                elif big:
+                    big_d0 = [c for d0, c in big if d0]
+                    res = ('token_amount_too_large', _("Token coin exceeds this server's largest quantum tier. Use Prepare coins to split it."),
+                           [min(big_d0, key=lambda c: c['token_data'].amount)] if big_d0 else None)
+                elif too_small:
+                    res = ('token_amount_too_small', _("Remaining token coins are below this server's smallest quantum."), None)
+            elif reason == 'need_bch' and req_depth == 0:
+                unconf_c, tmp_frz, conf = self._plain_bch(wallet)
+                if sum(c['value'] for c in conf) >= BCH_FOR_ONE_COIN + 2000:
+                    res = ('need_bch_fragmented', _("Confirmed BCH is split across too many small coins (max {n} per round). Use Prepare coins to consolidate.").format(n=MAX_BCH_COINS), conf)
+                elif tmp_frz >= BCH_AT_LEAST:
+                    res = ('need_bch_frozen', _("Companion BCH coins are locked by an active plain BCH CashFusion round."), None)
+                elif sum(c['value'] for c in unconf_c) >= BCH_AT_LEAST:
+                    res = ('need_bch_unconfirmed', _("Waiting for companion BCH coins to confirm (1 confirmation required)."), unconf_c)
+            elif reason == 'too_many_token_coins':
+                res = ('too_many_token_coins', _("A token address holds more than {n} fungible token coins of this category; use Prepare coins to consolidate.").format(n=tt.MAX_OWN_TOKEN_INPUTS),
+                       next((g for g in by_depth.get(0, ()) if len(g) > tt.MAX_OWN_TOKEN_INPUTS), None))
+            elif reason == 'dusted':
+                g = next((g for d, g in dusted_groups if d == 0 and _group_tier_eligible(g, token_tiers)), None)
+                res = ('dusted', _("Token address has too many co-located BCH dust coins; freeze them or use Prepare coins."), ((g, colocated.get(g[0]['address'], ())) if g else None))
+            return res if _with_ctx else res[:2]
+
+    def plan_coin_preparation(self, wallet, categories=None, *, include_optional=False):
+        """Return a `CoinPrepPlan` for reshaping incompatible (or optionally high-tier) coins, or `None`."""
+        if not (can_fuse_from(wallet) and can_fuse_to(wallet)) or self.server_tiers_info()[0] != 'ok':
+            return None
+        with wallet.lock:
+            wanted = list(get_categories(wallet) if categories is None else categories) if hasattr(wallet, '_token_fusions') else []
+            if not wanted:
+                return None
+            overview, buckets = self.token_overview(wallet), self.bch_buckets(wallet)
+            ext_bch = sorted((c for _a, cs in buckets for c in cs), key=lambda c: c['value'])
+            cfg = getattr(self.plugin, 'config', None)
+            allow_u = not (cfg is not None and cfg.get('confirmed_only', False))
+            shape_kind = {'token_sats_out_of_range': 'normalize_tokens', 'too_many_token_coins': 'consolidate_tokens', 'token_amount_too_large': 'split_tokens'}
+            bch_outs_for = lambda avail: [PREPARE_BCH_TARGET] * (2 if avail >= 2 * PREPARE_BCH_TARGET + 2000 else 1)
+
+            def _plan(kind, title, summary, inputs, tok_outs=(), bch_outs=(), required=True):
+                sig = (kind, tuple(sorted((c['prevout_hash'], c['prevout_n']) for c in inputs)),
+                       tuple((td.id_hex, td.amount, s) for td, s in tok_outs), tuple(bch_outs))
+                return CoinPrepPlan(kind, required, sig, title, summary, list(inputs), list(tok_outs), list(bch_outs))
+
+            def _split_bch(src, kind, summary, required=True, title=None):
+                return _plan(kind, title or _("Prepare BCH funding coins for CashTokenFusion"),
+                             summary, src, bch_outs=bch_outs_for(sum(c['value'] for c in src)), required=required)
+
+            def _token_plan(kind, tok_name, summary, tok_in, cat_tiers, cap, coloc=(), required=True):
+                tiers_g = [self._pick_prep_tier(cat_tiers, c['token_data'].amount) for c in tok_in]
+                if len(tok_in) <= tt.MAX_OWN_TOKEN_INPUTS and all(tiers_g):
+                    tok_outs = [(c['token_data'], t.output_value) for c, t in zip(tok_in, tiers_g)]
+                else:
+                    tot, ts = sum(c['token_data'].amount for c in tok_in), list(cat_tiers.values())
+                    if tot < min(t.quantum for t in ts):
+                        return None
+                    max_t = max(ts, key=lambda t: t.quantum * tt.max_safe_units(t))
+                    max_c, t_sel = max_t.quantum * tt.max_safe_units(max_t), self._pick_prep_tier(cat_tiers, tot) or max_t
+                    n = min(-(-tot // max_c), 16)
+                    chunks = [max_c] * (n - 1) + [tot - max_c * (n - 1)] if n * max_c < tot else [tot // n + (i < tot % n) for i in range(n)]
+                    tok_outs = [(tt.fungible(tok_in[0]['token_data'].id, ch), t_sel.output_value) for ch in chunks]
+                inputs, bch_outs = list(tok_in), []
+                need = max(0, sum(s for _td, s in tok_outs) + 230 * (len(inputs) + len(tok_outs) + 2) + 800 - sum(c['value'] for c in inputs))
+                if need > 0:
+                    excl = {c['address'] for c in inputs}
+                    cands = [c for c in ext_bch if c['address'] not in excl and c['value'] >= need]
+                    if not cands and allow_u:
+                        cands = sorted((c for c in self._plain_bch(wallet)[0] if c['address'] not in excl and c['value'] >= need), key=lambda c: c['value'])
+                    fee_c = next((c for c in cands if cap and c['value'] < cap), cands[0]) if cands else None
+                    coloc_val = sum(c['value'] for c in coloc)
+                    if fee_c is not None:
+                        inputs.append(fee_c)
+                        if coloc and cap and fee_c['value'] >= max(cap, 2 * PREPARE_BCH_TARGET + need + 1000):
+                            bch_outs = [PREPARE_BCH_TARGET, PREPARE_BCH_TARGET]
+                    elif coloc and coloc_val >= need + PREPARE_BCH_TARGET + 1000:
+                        inputs.extend(coloc[:MAX_BCH_COINS])
+                        bch_outs = bch_outs_for(coloc_val - need)
+                    else:
+                        return None
+                return _plan(kind, _("Prepare {tok} for CashTokenFusion").format(tok=tok_name), summary, inputs, tok_outs, bch_outs, required=required)
+
+            has_any_ready, opt_plan = False, None
+            for hex_id in wanted:
+                row = overview.get(hex_id)
+                if not row or not (row.unfused or row.blocked_coins or (row.count and allow_u and include_optional)):
+                    continue
+                st_c, cat_tiers, cat_mc, cat_sp = self.server_category_planning(hex_id, with_params=True)
+                if st_c != 'ok' or not cat_tiers:
+                    continue
+                cap, max_tier = self._practical_bch_cap(cat_sp, cat_mc)
+                tok_name, kind, ctx, plan = token_client.resolve_token_name(self.plugin, wallet, category_bytes(hex_id)), None, None, None
+
+                if row.unfused:
+                    can_fund, req_depth, reason = self.bch_funding_status(
+                        wallet, row.unfused, buckets=buckets, token_tiers=cat_tiers, max_components=cat_mc, server_params=cat_sp)
+                    if can_fund:
+                        has_any_ready = True
+                        continue
+                    if reason != 'inconclusive':
+                        kind, _msg, ctx = self.diagnose_category_issue(
+                            wallet, hex_id, row.unfused, buckets, token_tiers=cat_tiers, max_components=cat_mc,
+                            server_params=cat_sp, reason=reason, req_depth=req_depth, _with_ctx=True)
+
+                if ctx and kind in ('colocated_bch_too_large', 'dusted'):
+                    tok_in, coloc = ctx
+                    msg = _("Move {n} {tok} coin(s) off a shared address to fresh address(es).").format(n=len(tok_in), tok=tok_name)
+                    if kind == 'colocated_bch_too_large' and coloc:
+                        msg += '\n\n' + _("No-fee alternative: right-click the {bch} coin in the Coins tab and choose Freeze Coin.").format(bch=format_bch(sum(c['value'] for c in coloc)))
+                    plan = _token_plan('separate_colocated', tok_name, msg, tok_in, cat_tiers, cap, coloc)
+                elif ctx and kind in shape_kind:
+                    plan = _token_plan(shape_kind[kind], tok_name, _("Reshape {n} {tok} coin(s) on fresh address(es) to fit this CashTokenFusion server.").format(n=len(ctx), tok=tok_name), ctx, cat_tiers, cap)
+                elif ctx and (kind == 'bch_too_large' or (kind == 'need_bch_unconfirmed' and allow_u and include_optional and cap)):
+                    is_u = (kind == 'need_bch_unconfirmed')
+                    src = ([min((c for c in ctx if c['value'] >= cap), key=lambda c: c['value'])]
+                           if (is_u and any(c['value'] >= cap for c in ctx) and not any(bch_needed(1) <= c['value'] < cap for c in ctx))
+                           else ([] if is_u else ctx))
+                    if src:
+                        plan = _split_bch(src, 'split_bch', _("Split {target} funding coins from your {src} coin (max tier {tier}). Token coins are not touched.").format(
+                            target=format_bch(PREPARE_BCH_TARGET), src=format_bch(sum(c['value'] for c in src)), tier=format_bch(max_tier)), required=not is_u)
+                elif ctx and kind == 'need_bch_fragmented':
+                    picked_c, acc = [], 0
+                    for c in sorted(ctx, key=lambda x: -x['value'])[:40]:
+                        picked_c.append(c)
+                        acc += c['value']
+                        if acc >= PREPARE_BCH_TARGET + 160 * len(picked_c) + 1120:
+                            break
+                    est_fee = 160 * len(picked_c) + 120
+                    if acc >= BCH_FOR_ONE_COIN + est_fee:
+                        plan = _plan('consolidate_bch', _("Consolidate BCH funding coin for CashTokenFusion"),
+                                     _("Consolidate {n} small plain-BCH coins ({tot}) into a funding coin. Token coins are not touched.").format(n=len(picked_c), tot=format_bch(acc)),
+                                     picked_c, bch_outs=[PREPARE_BCH_TARGET] if acc >= PREPARE_BCH_TARGET + est_fee + 1000 else [])
+                elif not ctx and row.blocked_coins:
+                    req = row.blocked_reasons != {'unconfirmed_colocated'}
+                    if req or include_optional:
+                        addr0 = row.blocked_coins[0]['address']
+                        tok_in = [c for c in row.blocked_coins if c['address'] == addr0]
+                        plan = _token_plan('separate_blocked', tok_name, _("Move {n} {tok} coin(s) off a blocked address to fresh address(es).").format(n=len(tok_in), tok=tok_name),
+                                           tok_in, cat_tiers, cap, colocated_bch_coins(wallet, {addr0}), required=req)
+                if plan is None and not ctx and not row.unfused and allow_u and include_optional and hasattr(wallet, 'get_utxos'):
+                    ids, cat_b = identity_outpoints(wallet), category_bytes(hex_id)
+                    u_toks = [c for c in wallet.get_utxos(exclude_frozen=True, tokens_only=True)
+                              if c.get('height', 0) <= 0 and is_fungible_only(c, cat_b) and (c['prevout_hash'], c['prevout_n']) not in ids]
+                    uk, _um, uctx = (self.diagnose_category_issue(wallet, hex_id, u_toks, buckets, token_tiers=cat_tiers, max_components=cat_mc, server_params=cat_sp, reason='no_quantum', _with_ctx=True)
+                                     if u_toks else ('', '', None))
+                    if uctx and uk in shape_kind:
+                        plan = _token_plan(shape_kind[uk], tok_name, _("Reshape {n} unconfirmed {tok} coin(s) so they are ready once confirmed.").format(n=len(uctx), tok=tok_name), uctx, cat_tiers, cap, required=False)
+
+                if plan is not None:
+                    if plan.required:
+                        return plan
+                    opt_plan = opt_plan or plan
+
+            if include_optional and opt_plan is not None:
+                return opt_plan
+            if include_optional and has_any_ready:
+                usable0 = self.bch_buckets(wallet, 0, buckets)
+                if not (any(bch_needed(1) <= sum(c['value'] for c in cs) <= PREPARE_BCH_OPTIMIZE_THRESHOLD for _a, cs in usable0)
+                        or _can_fund_with_seed([(a, cs) for a, cs in usable0 if sum(c['value'] for c in cs) <= BCH_MAX], ())):
+                    high_b = sorted((cs for _a, cs in usable0 if sum(c['value'] for c in cs) > PREPARE_BCH_OPTIMIZE_THRESHOLD), key=lambda cs: sum(c['value'] for c in cs))
+                    if high_b:
+                        return _split_bch(
+                            list(high_b[0]), 'optimize_bch',
+                            _("You are already set to fuse with your {src} coin. Optionally split out {target} funding coins to increase your chances of matching players in the most active lower BCH tiers. Token coins are not touched.").format(
+                                target=format_bch(PREPARE_BCH_TARGET), src=format_bch(sum(c['value'] for c in high_b[0]))),
+                            required=False, title=_("Optional: improve CashTokenFusion BCH pool matching"))
+            return None
 
     def bch_buckets(self, wallet, min_depth=0, buckets=None):
         """Reuse a selection made under the same wallet lock across depths and candidate groups."""
@@ -2275,16 +2618,25 @@ class TokenFusing(PrintError):
                         )
                         accepted_preplan = (p_key, plans, p_quanta, p_tiers)
                         return True
-                    if feasible:
+                    if feasible and token_client.is_token_coins_structurally_feasible(
+                        category, coins_dict, tok_amts, eff_tiers,
+                        available_tiers=avail_bch_tiers,
+                        num_components=max_components,
+                        component_feerate=comp_feerate,
+                        min_excess_fee=min_ef,
+                        max_excess_fee=max_ef,
+                        practical=True,
+                    ):
                         had_stochastic_plan_miss = True
                     return False
 
-                def fund_cand(cand_coins, depth, plan_rng):
+                def fund_cand(cand_coins, depth, plan_rng, *, skip_coloc=False):
                     nonlocal had_bch_funded, had_fitting_tokens, had_bch_coloc_reject
                     nonlocal had_too_many_token_coins, any_pruned
                     rej = []
-                    limits = _group_funding_limits(cand_coins, coloc_by_addr, token_tiers=eff_tiers,
-                                                   max_components=max_components, reject_reason_out=rej)
+                    limits = _group_funding_limits(
+                        cand_coins, {} if skip_coloc else coloc_by_addr, token_tiers=eff_tiers,
+                        max_components=max_components, reject_reason_out=rej)
                     if limits is None:
                         if 'dusted' in rej:
                             had_bch_coloc_reject = True
@@ -2319,6 +2671,7 @@ class TokenFusing(PrintError):
 
                 chosen = []
                 chosen_depth = 0
+                skipped_coloc = ()
                 tiers_ver_snap = getattr(fusion, '_tiers_ver_at_greet', None)
                 if tiers_ver_snap is None:
                     tiers_ver_snap = self.tiers_version()
@@ -2347,6 +2700,7 @@ class TokenFusing(PrintError):
                             break
                     if chosen:
                         break
+                    pairs = []
                     single_groups = [g for g in by_depth[depth] if len(g) == 1]
                     if len(single_groups) >= 2:
                         usable_depth = self.bch_buckets(wallet, depth, buckets)
@@ -2371,15 +2725,31 @@ class TokenFusing(PrintError):
                                 break
                     if chosen:
                         break
+                    # Depth-0 fallback: if unplannable co-located plain BCH prevented every atomic attempt,
+                    # retry leaving pre-existing co-located plain BCH untouched and funding from external BCH.
+                    if depth == 0 and had_bch_funded:
+                        for cand_fb in addr_groups + pairs:
+                            coloc_c = [c for a in {x['address'] for x in cand_fb} for c in coloc_by_addr.get(a, ())]
+                            if not coloc_c:
+                                continue
+                            bch_coins = fund_cand(cand_fb, 0, rng, skip_coloc=True)
+                            if bch_coins:
+                                chosen = cand_fb
+                                chosen_depth = 0
+                                skipped_coloc = coloc_c
+                                break
+                        if chosen:
+                            break
                 if not chosen:
+                    def _diag(r):
+                        srv_p = (avail_bch_tiers, comp_feerate, min_ef, max_ef) if can_check_plan else None
+                        return self.diagnose_category_issue(
+                            wallet, category_hex(category), unfused, buckets=buckets,
+                            token_tiers=eff_tiers, max_components=max_components, server_params=srv_p, reason=r)
                     if not had_fitting_tokens:
                         if not any_pruned:
-                            if had_bch_coloc_reject:
-                                nf_reason = 'need_bch'
-                            elif had_too_many_token_coins:
-                                nf_reason = 'too_many_token_coins'
-                            else:
-                                nf_reason = 'no_quantum'
+                            nf_reason = ('need_bch' if had_bch_coloc_reject
+                                         else ('too_many_token_coins' if had_too_many_token_coins else 'no_quantum'))
                             self._record_nothing_fits(
                                 wallet, category_hex(category), outpoints(unfused),
                                 bch_ops_all if had_bch_coloc_reject else None,
@@ -2392,6 +2762,9 @@ class TokenFusing(PrintError):
                             raise FusionError('not enough BCH coins to go with the tokens')
                         if had_too_many_token_coins:
                             raise FusionError('token address has too many fungible token coins to fuse in one round')
+                        kind_q, msg_q = _diag('no_quantum')
+                        if kind_q == 'token_sats_out_of_range':
+                            raise FusionError(f'no token coin fits ({msg_q})')
                         raise FusionError('no token coin fits any CashTokenFusion quantum offered by the server')
                     if (not any_pruned and not had_stochastic_plan_miss
                             and not (had_bch_funded and any_depth_pruned)):
@@ -2401,7 +2774,10 @@ class TokenFusing(PrintError):
                             reason='no_plan' if had_bch_funded else 'need_bch',
                         )
                     if had_bch_funded:
-                        raise FusionError('No outputs available for this CashTokenFusion round (the selected coins do not fit).')
+                        kind_p, msg_p = _diag('no_plan')
+                        if hasattr(fusion, 'print_error'):
+                            fusion.print_error(f'CashTokenFusion planning failed ({kind_p}): {msg_p}')
+                        raise FusionError(f'No outputs available for this CashTokenFusion round ({msg_p})')
                     raise FusionError('not enough BCH coins to go with the tokens')
                 cur_prov_key = _wallet_provenance_key(wallet)
                 if cur_prov_key != start_prov_key or chosen_depth >= get_fuse_depth(wallet):
@@ -2433,6 +2809,7 @@ class TokenFusing(PrintError):
                     'bch_ops': frozenset((c['prevout_hash'], c['prevout_n']) for c in bch_coins),
                     'bch_addrs': chosen_bch_addrs,
                     'all_addrs': chosen_tok_addrs | chosen_bch_addrs,
+                    'allowed_coloc_bch': frozenset(f"{c['prevout_hash']}:{c['prevout_n']}" for c in skipped_coloc),
                     'token_fusing': self,
                 }
                 fusion.add_coins_from_wallet(wallet, active_password, chosen + bch_coins)
@@ -2497,33 +2874,43 @@ class TokenFusing(PrintError):
         with self.plugin.lock:
             wallets = [(w, pw, self._autofuse_gen.get(w, 0)) for w, pw in self.autofusing_wallets.items()]
         now = self.clock()
+        prep_prompts = []
         for wallet, password, auto_gen in wallets:
             network = wallet.network
             if not (network and network.is_connected() and wallet.up_to_date):
                 continue
             chosen_hex_id = None
+            chosen_sig = None
             with wallet.lock:
                 if not hasattr(wallet, '_token_fusions') or self.live_fusions(wallet):
                     continue
                 not_before = self.next_auto.setdefault(wallet, {})
-                wanted = [h for h in get_categories(wallet) if not_before.get(h, now) <= now]
-                if not wanted:
-                    continue
+                last_sigs = self._last_auto_sig.setdefault(wallet, {})
                 overview = self.token_overview(wallet)
-                wanted = [h for h in wanted if h in overview and overview[h].unfused]
+                selected_cats = [h for h in get_categories(wallet) if h in overview and (overview[h].unfused or overview[h].blocked)]
                 state_t, server_tiers_t, _err_t = self.server_tiers_info()
                 if state_t == 'ok' and tt.WILDCARD_HEX not in server_tiers_t:
-                    wanted = [h for h in wanted if h in server_tiers_t]
-                if not wanted:
+                    selected_cats = [h for h in selected_cats if h in server_tiers_t]
+                if not selected_cats:
                     continue
-                self._rng().shuffle(wanted)
                 buckets = self.bch_buckets(wallet)
                 bch_ops = outpoints(c for _, cs in buckets for c in cs)
+                wanted, sigs_by_hex = [], {}
+                for h in selected_cats:
+                    unfused_h = overview[h].unfused
+                    if not unfused_h:
+                        continue
+                    cur_sig = (outpoints(unfused_h), bch_ops | outpoints(colocated_bch_coins(wallet, {c['address'] for c in unfused_h})))
+                    sigs_by_hex[h] = cur_sig
+                    prev = last_sigs.get(h)
+                    if not_before.get(h, now) <= now or (prev is not None and now >= prev[0] + AUTO_COIN_CHANGE_FLOOR and cur_sig != prev[1]):
+                        not_before.pop(h, None)
+                        wanted.append(h)
+                if wanted:
+                    self._rng().shuffle(wanted)
                 for hex_id in wanted:
                     unfused = overview[hex_id].unfused
-                    token_addrs = {c['address'] for c in unfused}
-                    coloc_ops = outpoints(colocated_bch_coins(wallet, token_addrs))
-                    if self.fits_nothing(wallet, hex_id, outpoints(unfused), bch_ops=bch_ops | coloc_ops):
+                    if self.fits_nothing(wallet, hex_id, sigs_by_hex[hex_id][0], bch_ops=sigs_by_hex[hex_id][1]):
                         continue
                     _st_cat, cat_tiers, cat_max_comp, cat_srv_params = self.server_category_planning(
                         hex_id, with_params=True)
@@ -2533,7 +2920,14 @@ class TokenFusing(PrintError):
                     if not can_fund and reason_f != 'inconclusive':
                         continue
                     chosen_hex_id = hex_id
+                    chosen_sig = sigs_by_hex[hex_id]
                     break
+                if chosen_hex_id is None and self.on_prepare_needed is not None and get_auto_prepare(wallet):
+                    prep_plan = self.plan_coin_preparation(wallet, categories=selected_cats, include_optional=False)
+                    if prep_plan is not None and prep_plan.required:
+                        if self._prompted_prep_sig.get(wallet) != prep_plan.state_sig:
+                            self._prompted_prep_sig[wallet] = prep_plan.state_sig
+                            prep_prompts.append((wallet, prep_plan))
             if chosen_hex_id is None:
                 continue
             category = category_bytes(chosen_hex_id)
@@ -2542,9 +2936,18 @@ class TokenFusing(PrintError):
                                   auto_gen=auto_gen, expected_server=server)
                 with wallet.lock:
                     self.next_auto.setdefault(wallet, {})[chosen_hex_id] = now + AUTO_INTERVAL
+                    if chosen_sig is not None:
+                        self._last_auto_sig.setdefault(wallet, {})[chosen_hex_id] = (now, chosen_sig)
                 self.print_error("started CashTokenFusion for", chosen_hex_id)
             except RuntimeError as e:
                 self.print_error(f"CashTokenFusion not started: {e}")
+        cb = self.on_prepare_needed
+        if cb is not None:
+            for wallet, prep_plan in prep_prompts:
+                try:
+                    cb(wallet, prep_plan)
+                except Exception as e:
+                    self.print_error(f"CashTokenFusion prepare prompt failed: {e!r}")
 
     @staticmethod
     def _collect_server_children(srv, extra_ctls=(), extra_coverts=(), extra_handlers=()):

@@ -215,22 +215,22 @@ class TestServerAndWalletBoxes(QtCase):
         box.update_server()
 
         self.assertEqual((box.le_host.text(), box.le_port.text(), box.cb_ssl.isChecked()),
-                         ('localhost', '8788', False))
+                         ('tokenfusion.pat.mn', '8789', True))
         self.assertFalse(box.btn_default.isEnabled())
         self.assertEqual([box.combo_host.itemText(i) for i in range(box.combo_host.count())],
-                         ['localhost (8788)', 'tokenfusion.pat.mn (8789, ssl, test)'])
+                         ['tokenfusion.pat.mn (8789, ssl)', 'localhost (8788)'])
 
         probed = []
         orig_fetch = token_wallet.TokenFusing.fetch_server_tiers
         self.patch(token_wallet.TokenFusing, 'fetch_server_tiers',
                    lambda m, *a, **kw: probed.append((m.get_server(), kw.get('force'))) or orig_fetch(m, *a, **kw))
         box.combo_host.activated.emit(1)
-        self.assertEqual(self.token_fusing.get_server(), token_wallet.TEST_MAINNET_SERVER)
+        self.assertEqual(self.token_fusing.get_server(), token_wallet.LOCAL_SERVER)
         self.assertEqual((box.le_host.text(), box.le_port.text(), box.cb_ssl.isChecked()),
-                         ('tokenfusion.pat.mn', '8789', True))
+                         ('localhost', '8788', False))
         self.assertTrue(box.btn_default.isEnabled())
 
-        # Opening settings alone should not contact the remote server.
+        # Opening settings alone should not contact the server.
         probed.clear()
         self.shown(box)
         self.assertEqual(probed, [])
@@ -256,7 +256,7 @@ class TestServerAndWalletBoxes(QtCase):
         self.assertTrue(any(force is True for _srv, force in probed))
 
         box.btn_default.click()
-        self.assertEqual(self.token_fusing.get_server(), token_wallet.DEFAULT_SERVER)
+        self.assertEqual(self.token_fusing.get_server(), token_wallet.default_server())
         self.assertFalse(box.btn_default.isEnabled())
 
         # Server status text is HTML-escaped to prevent XSS.
@@ -271,11 +271,11 @@ class TestServerAndWalletBoxes(QtCase):
         box.le_port.setFocus()
         self.patch(QApplication, 'focusWidget', staticmethod(lambda: box.le_port))
         box._on_server_editing_finished()
-        self.assertEqual(self.token_fusing.get_server(), token_wallet.DEFAULT_SERVER)
+        self.assertEqual(self.token_fusing.get_server(), token_wallet.default_server())
         box.le_port.setText('9999')
         box.hide()
-        self.assertEqual(self.token_fusing.get_server(), ('new-host.example', 9999, False))
-        self.token_fusing.notify_server_status(False, ('stale', 'old server'), server=token_wallet.DEFAULT_SERVER)
+        self.assertEqual(self.token_fusing.get_server(), ('new-host.example', 9999, True))
+        self.token_fusing.notify_server_status(False, ('stale', 'old server'), server=token_wallet.default_server())
         self.assertEqual(self.token_fusing.server_status, (True, ('Ok', '')))
 
         # Tabbing Host -> Port -> SSL -> outside commits dirty endpoint; erasing port disables Check
@@ -292,14 +292,14 @@ class TestServerAndWalletBoxes(QtCase):
         self.assertIsNone(self.token_fusing.get_server())
         self.patch(QApplication, 'focusWidget', staticmethod(lambda: box.btn_default))
         box.eventFilter(box.cb_ssl, QEvent(QEvent.FocusOut))
-        self.assertEqual(self.token_fusing.get_server(), ('tabbed.example', 8791, False))
+        self.assertEqual(self.token_fusing.get_server(), ('tabbed.example', 8791, True))
 
         box.le_port.clear()
         box.le_port.textEdited.emit('')
         self.assertFalse(box.btn_check.isEnabled())
         box._on_check_clicked()
         box.user_changed_server()
-        self.assertEqual(self.token_fusing.get_server(), ('tabbed.example', 8791, False))
+        self.assertEqual(self.token_fusing.get_server(), ('tabbed.example', 8791, True))
         box.le_host.clear()
         box.user_changed_server()
         self.assertIsNone(self.token_fusing.get_server())
@@ -567,15 +567,67 @@ class TestServerAndWalletBoxes(QtCase):
         w_noplan = self.wallet(tokens=((Q, 1000),), bch_coins=(9_000_000,))
         st_np = self.wallet_box_status(w_noplan, tiers={HEX: (TOKEN_TIER_A,)}, params_key=(23, 1000, 12, 300_000, (10_000,)))
         self.assertNotIn('Ready', st_np)
-        self.assertIn('output plan', st_np)
+        self.assertIn('too large', st_np)
+        self.assertIn('Prepare coins', st_np)
 
         w_3tok = self.wallet(tokens=(), bch_coins=(200_000,))
         same_addr = w_3tok.get_receiving_addresses()[0]
         for _ in range(3):
             self.chain.fund(w_3tok, same_addr, 1000, Q)
         st_3 = self.wallet_box_status(w_3tok, tiers={HEX: (TOKEN_TIER_A,)}, params_key=(23, 1000, 12, 300_000, (10_000, 100_000)))
-        self.assertIn('consolidate or move', st_3)
+        self.assertIn('consolidate', st_3)
         self.assertNotIn('quantum', st_3)
+
+        # Co-located oversized BCH (with no external BCH), opt-in auto-prepare (default OFF), depth-0 fallback, and 0-conf colocated.
+        w_coloc = self.wallet(tokens=(), bch_coins=())
+        shared_addr = w_coloc.get_receiving_addresses()[2]
+        self.chain.fund(w_coloc, shared_addr, 657, 2500, CATEGORY)
+        self.chain.fund(w_coloc, shared_addr, 2_303_004_112)
+        win_coloc, shown_txs, shown_dlgs = self.window(w_coloc), [], []
+        def _fake_show_tx(tx, tx_desc=None, **kw):
+            shown_txs.append((tx, tx_desc))
+            d = SimpleNamespace(_closed=False, isVisible=lambda: True, raise_=lambda: None, activateWindow=lambda: None)
+            shown_dlgs.append(d)
+            return d
+        win_coloc.show_transaction = _fake_show_tx
+        self.added(w_coloc, categories=(HEX,), autofuse=True)
+        srv_p = ('127.0.0.1', 8788, False)
+        self.token_fusing.set_server(*srv_p)
+        self.token_fusing.update_server_tiers(
+            srv_p, get_current_genesis_hash(), {HEX: (token_tier(CATEGORY, 100),)},
+            params_key=(23, 1000, 12, 300_000, (10_000, 33_000, 100_000, 330_000, 1_000_000, 3_300_000, 10_000_000, 33_000_000)))
+        pbox = self.shown(token_qt.TokenWalletBox(self.plugin, w_coloc, window=win_coloc))
+        try:
+            st_col = pbox.status_text()
+            self.assertFalse(token_wallet.get_auto_prepare(w_coloc) or pbox.chk_auto_prepare.isChecked())
+            self.assertTrue('23.03004112 BCH' in st_col and 'Freeze that BCH coin' in st_col and pbox.btn_prepare.isEnabled())
+            with mock.patch.object(token_qt.QMessageBox, 'exec_', lambda m: None), \
+                 mock.patch.object(token_qt.QMessageBox, 'clickedButton', lambda m: m.defaultButton()), \
+                 mock.patch.object(token_qt.QMessageBox, 'warning', side_effect=AssertionError('unexpected warning')):
+                pbox.btn_prepare.click()
+                prep_tx, prep_desc = shown_txs[0]
+                self.assertTrue('Prepare' in prep_desc and sum(td.amount for td in prep_tx.token_datas() if td) == 2500
+                                and [v for _t, _a, v in prep_tx.outputs()].count(token_wallet.PREPARE_BCH_TARGET) == 2
+                                and all(w_coloc.is_mine(a) for _t, a, _v in prep_tx.outputs()))
+                shown_dlgs[0]._closed = True
+                self.token_fusing.run()
+                self.drain_posted()
+                self.assertEqual(len(shown_txs), 1)
+                pbox.chk_auto_prepare.click()
+                self.token_fusing.run()
+                self.drain_posted()
+                self.assertTrue(token_wallet.get_auto_prepare(w_coloc) and len(shown_txs) == 2)
+                shown_dlgs[1]._closed = True
+                self.token_fusing.run()
+                self.assertEqual(self.posted, [])
+            self.chain.fund(w_coloc, w_coloc.get_receiving_addresses()[3], 614_152)
+            pbox.refresh()
+            self.assertTrue('Ready' in pbox.status_text() and not pbox.btn_prepare.isEnabled())
+            self.chain.fund(w_coloc, shared_addr, 40_000_000, height=0)
+            pbox.refresh()
+            self.assertTrue('unconfirmed co-located coin' in pbox.status_text() and pbox.btn_prepare.isEnabled())
+        finally:
+            pbox.close()
 
         # Discovery error sequence tracking: newer error E2 replaces E1; newer live failure B beats queued callback A.
         w_err = self.wallet(tokens=((5 * Q, 800),), bch_coins=(200_000,))
