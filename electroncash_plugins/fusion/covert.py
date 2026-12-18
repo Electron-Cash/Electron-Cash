@@ -71,12 +71,15 @@ def is_tor_port(host, port):
         except AttributeError:
             pass
         s = socketclass(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(0.1)
-        s.connect((host, port))
-        # Tor responds uniquely to HTTP-like requests
-        s.send(b"GET\n")
-        if b"Tor is not an HTTP Proxy" in s.recv(1024):
-            return True
+        try:
+            s.settimeout(0.1)
+            s.connect((host, port))
+            # Tor responds uniquely to HTTP-like requests
+            s.send(b"GET\n")
+            if b"Tor is not an HTTP Proxy" in s.recv(1024):
+                return True
+        finally:
+            s.close()
     except socket.error:
         pass
     return False
@@ -139,6 +142,7 @@ class CovertConnection:
     slotnum = None
     t_ping = None
     conn_number = None
+    dead = False
     def __init__(self):
         self.wakeup = threading.Event()
     def wait_wakeup_or_time(self, t):
@@ -152,22 +156,87 @@ class CovertConnection:
     def inactive(self):
         raise Unrecoverable("timed out from inactivity (this is a bug!)")
 
+class _TransportError(Exception):
+    """Internal wrapper distinguishing recoverable send_pb failures from guard rejections."""
+    def __init__(self, exc):
+        super().__init__(str(exc))
+        self.exc = exc
+
+
 class CovertSlot:
-    def __init__(self, submit_timeout):
+    def __init__(self, submit_timeout, lock=None):
         self.submit_timeout = submit_timeout
+        self.lock = lock
         self.t_submit = None # The requested start time of work.
         self.submsg = None # The work to be done.
+        self.pre_submit = None # Optional pre-send validation callback (e.g. wallet coin recheck).
+        self.reassigned_at = None # Timestamp when this slot was reassigned to a spare connection.
         self.done = True # Whether last work requested is done.
         self.covconn = None # which CovertConnection is assigned to work on this slot
-    def submit(self):
-        connection = self.covconn.connection
-        send_pb(connection, pb.CovertMessage, self.submsg, timeout=self.submit_timeout)
+    def submit(self, scheduled_time=None):
+        if self.lock is not None:
+            with self.lock:
+                covconn = self.covconn
+                connection = covconn.connection
+                submsg = self.submsg
+                pre_submit = self.pre_submit
+        else:
+            covconn = self.covconn
+            connection = covconn.connection
+            submsg = self.submsg
+            pre_submit = self.pre_submit
+        def do_send():
+            send_pb(connection, pb.CovertMessage, submsg, timeout=self.submit_timeout)
+        def guarded_send():
+            try:
+                do_send()
+            except Unrecoverable:
+                raise
+            except Exception as e:
+                raise _TransportError(e) from e
+        if pre_submit is not None:
+            try:
+                guard = pre_submit(scheduled_time)
+            except Unrecoverable:
+                raise
+            except FusionError as e:
+                raise Unrecoverable(str(e)) from e
+            except Exception as e:
+                raise Unrecoverable(f'{type(e).__name__}: {e}') from e
+            if callable(guard):
+                try:
+                    guard(guarded_send, connection)
+                except _TransportError as te:
+                    raise te.exc from te.__cause__
+                except Unrecoverable:
+                    raise
+                except FusionError as e:
+                    raise Unrecoverable(str(e)) from e
+                except Exception as e:
+                    raise Unrecoverable(f'{type(e).__name__}: {e}') from e
+            else:
+                do_send()
+        else:
+            do_send()
         resmsg, mtype = recv_pb(connection, pb.CovertResponse, 'ok', 'error', timeout=self.submit_timeout)
         if mtype == 'error':
             raise Unrecoverable('error from server: ' + repr(resmsg.message))
-        self.done = True
-        self.t_submit = None
-        self.covconn.t_ping = None # if a submission is done, no ping is needed.
+        if self.lock is not None:
+            with self.lock:
+                # Clear prior-phase fields BEFORE publishing done=True so a controller
+                # woken by check_done() cannot have its next t_submit erased.
+                self.t_submit = None
+                self.pre_submit = None
+                self.reassigned_at = None
+                if self.covconn is covconn:
+                    covconn.t_ping = None # if a submission is done, no ping is needed.
+                self.done = True
+        else:
+            self.t_submit = None
+            self.pre_submit = None
+            self.reassigned_at = None
+            covconn.t_ping = None
+            self.done = True
 
 class CovertSubmitter(PrintError):
     stopping = False
@@ -208,7 +277,8 @@ class CovertSubmitter(PrintError):
         #  - When a connection dies / times out and it was assigned to a slot, it immediately reassigns the slot to another connection.
         #    If reassignment is not possible, then the entire covert submission mechanism stops itself.
 
-        self.slots  = [CovertSlot(self.submit_timeout) for _ in range(num_slots)]
+        self.lock = threading.RLock()
+        self.slots  = [CovertSlot(self.submit_timeout, lock=self.lock) for _ in range(num_slots)]
 
         self.spare_connections = []
 
@@ -223,8 +293,6 @@ class CovertSubmitter(PrintError):
         self.count_attempted = 0 # how many connections have been attempted (or are being attempted)
         self.count_established = 0 # how many connections were made successfully
         self.count_failed = 0 # how many connections could not be made
-
-        self.lock = threading.RLock()
 
     def wake_all(self,):
         with self.lock:
@@ -292,38 +360,44 @@ class CovertSubmitter(PrintError):
     def schedule_submit(self, slot_num, tstart, submsg):
         """ Schedule a submission on a specific slot. """
         slot = self.slots[slot_num]
-        assert slot.done, "tried to set new work when prior work not done"
-        slot.submsg = submsg
-        slot.done = False
-        slot.t_submit = tstart
-        covconn = slot.covconn
+        with self.lock:
+            assert slot.done, "tried to set new work when prior work not done"
+            slot.submsg = submsg
+            slot.pre_submit = None
+            slot.reassigned_at = None
+            slot.done = False
+            slot.t_submit = tstart
+            covconn = slot.covconn
         if covconn is not None:
             covconn.wakeup.set()
 
-    def schedule_submissions(self, tstart, slot_messages):
+    def schedule_submissions(self, tstart, slot_messages, pre_submit=None):
         """ Schedule submissions on all slots. For connections without a message,
         optionally send them a ping."""
         slot_messages = tuple(slot_messages)
         assert len(slot_messages) == len(self.slots)
 
-        # note we don't take a lock; because of this we step carefully by
-        # first touching spares, then slots.
+        to_wake = []
+        with self.lock:
+            for c in self.spare_connections:
+                c.t_ping = tstart
+                to_wake.append(c)
 
-        # first we tell the spare connections that they will need to make a ping.
-        for c in tuple(self.spare_connections): # copy in case of mutation mid-iteration
-            c.t_ping = tstart
+            for slot, submsg in zip(self.slots, slot_messages):
+                covconn = slot.covconn
+                if submsg is None:
+                    slot.pre_submit = None
+                    slot.reassigned_at = None
+                    covconn.t_ping = tstart
+                else:
+                    slot.submsg = submsg
+                    slot.pre_submit = pre_submit
+                    slot.reassigned_at = None
+                    slot.done = False
+                    slot.t_submit = tstart
+                to_wake.append(covconn)
+        for c in to_wake:
             c.wakeup.set()
-
-        # then we tell the slots that there is a message to submit.
-        for slot, submsg in zip(self.slots, slot_messages):
-            covconn = slot.covconn
-            if submsg is None:
-                covconn.t_ping = tstart
-            else:
-                slot.submsg = submsg
-                slot.done = False
-                slot.t_submit = tstart
-            covconn.wakeup.set()
 
     def run_connection(self, covconn, conn_time, rand_delay, connect_timeout):
         # Main loop for connection thread
@@ -339,8 +413,9 @@ class CovertSubmitter(PrintError):
                 proxy_opts = None
             else:
                 unique = f'CF{self.randtag}_{covconn.conn_number}'
-                proxy_opts = dict(proxy_username = unique, proxy_password = unique)
-                proxy_opts.update(self.proxy_opts)
+                proxy_opts = dict(self.proxy_opts)
+                proxy_opts['proxy_username'] = unique
+                proxy_opts['proxy_password'] = unique
             limiter.bump()
             try:
                 connection = open_connection(self.dest_addr, self.dest_port, conn_timeout=connect_timeout, ssl=self.ssl, socks_opts = proxy_opts)
@@ -356,23 +431,28 @@ class CovertSubmitter(PrintError):
             tend = time.monotonic()
             self.print_error(f"[{covconn.conn_number}] connection established after {(tend-tbegin):.3f}s")
 
-            covconn.delay = rand_trap(self.rng) * self.randspan
             last_action_time = time.monotonic()
 
             # STATE 2 - working
             while not self.stopping:
                 # (First preference: stop)
                 nexttime = None
-                slotnum = covconn.slotnum
-                # Second preference: submit something
-                if slotnum is not None:
-                    slot = self.slots[slotnum]
-                    nexttime = slot.t_submit
-                    action = slot.submit
-                # Third preference: send a ping
-                if nexttime is None and covconn.t_ping is not None:
-                    nexttime = covconn.t_ping
-                    action = covconn.ping
+                is_slot_submit = False
+                reassigned_at = None
+                with self.lock:
+                    slotnum = covconn.slotnum
+                    # Second preference: submit something
+                    if slotnum is not None:
+                        slot = self.slots[slotnum]
+                        nexttime = slot.t_submit
+                        if nexttime is not None:
+                            action = slot.submit
+                            is_slot_submit = True
+                            reassigned_at = slot.reassigned_at
+                    # Third preference: send a ping
+                    if nexttime is None and covconn.t_ping is not None:
+                        nexttime = covconn.t_ping
+                        action = covconn.ping
                 # Last preference: wait doing nothing
                 if nexttime is None:
                     nexttime = last_action_time + TIMEOUT_INACTIVE_CONNECTION
@@ -387,7 +467,11 @@ class CovertSubmitter(PrintError):
                 # reached action time, time to do it
                 label = f"[{covconn.conn_number}-{slotnum}-{action.__name__}]"
                 try:
-                    action()
+                    if is_slot_submit:
+                        expected_time = max(nexttime, reassigned_at) if reassigned_at is not None else nexttime
+                        action(expected_time)
+                    else:
+                        action()
                 except Unrecoverable as e:
                     self.print_error(f"{label} unrecoverable {e}")
                     self.stop(_exception=e)
@@ -409,20 +493,37 @@ class CovertSubmitter(PrintError):
             # in case of any problem, record the exception and if we have a slot, reassign it.
             exception = e
             with self.lock:
+                covconn.dead = True
                 slotnum = covconn.slotnum
                 if slotnum is not None:
-                    try:
-                        spare = self.spare_connections.pop()
-                    except IndexError:
-                        # We failed, and there are no spares. Party is over!
+                    spare = None
+                    while self.spare_connections:
+                        cand = self.spare_connections.pop()
+                        if not cand.dead:
+                            spare = cand
+                            break
+                    if spare is None:
+                        # We failed, and there are no live spares. Party is over!
                         self.stop(_exception = exception)
                     else:
-                        # Found a spare.
+                        # Found a live spare.
                         self.slots[slotnum].covconn = spare
+                        self.slots[slotnum].reassigned_at = time.monotonic()
                         spare.slotnum = slotnum
                         spare.wakeup.set()
                         covconn.slotnum = None
+                else:
+                    try:
+                        self.spare_connections.remove(covconn)
+                    except ValueError:
+                        pass
         finally:
+            with self.lock:
+                covconn.dead = True
+                try:
+                    self.spare_connections.remove(covconn)
+                except ValueError:
+                    pass
             if covconn.connection:
                 covconn.connection.close()
 
@@ -442,6 +543,7 @@ class CovertSubmitter(PrintError):
     def check_done(self):
         """ Make sure that condition is good, and all slots have completed the work. """
         self.check_ok()
-        num_missing = sum(1 for s in self.slots if not s.done)
+        with self.lock:
+            num_missing = sum(1 for s in self.slots if not s.done)
         if num_missing > 0:
             raise FusionError(f"Covert submissions were too slow ({num_missing} incomplete out of {len(self.slots)}).")
