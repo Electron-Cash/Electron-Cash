@@ -830,9 +830,28 @@ class Abstract_Wallet(PrintError, SPVDelegate):
                 if tx is not None:
                     self.add_transaction(tx_hash, tx)
                     save = True
+
+        stale = self._find_spend_without_coin(my_addrs)
+        if stale:
+            # The saved history is inconsistent; download it again from the server.
+            self.print_error("history spends a coin it never received:", *stale, "- clearing history")
+            self.clear_history()
+            # Let the synchronizer subscribe to retired change addresses again.
+            self.storage.put('synchronizer_retired_change_scripthashes', [])
+            save = True
         if save:
             self.save_transactions()
             self.cashacct.save()
+
+    def _find_spend_without_coin(self, addrs):
+        """Returns (address, 'txid:n') for the first saved spend of a coin that
+        the address's history does not show it receiving, or None."""
+        for addr in addrs:
+            received, spent = self.get_addr_io(addr)
+            for ser in spent:
+                if ser not in received:
+                    return addr, ser
+        return None
 
     def basename(self):
         return os.path.basename(self.storage.path) if self.storage.path else f"memory:{id(self.storage)}"
