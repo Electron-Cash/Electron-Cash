@@ -155,6 +155,31 @@ class TestAddrBalanceCache(WalletTestCase):
         w.storage.put('stored_height', 1100)
         self.assertEqual((5000, 0, 0), w.get_addr_balance(addr))
 
+    def _save_spend(self, history):
+        w = restore_wallet_from_text('qr2q6aadv6nxmqwjt8qmax76yqp09mlqzq5jsz5fe9',
+                                     path=self.wallet_path, config=self.config)['wallet']
+        addr = w.get_receiving_addresses()[0]
+        funding, spending = '33' * 32, '44' * 32
+        w._history[addr] = [(h, 1000 + i) for i, h in enumerate(history(funding, spending))]
+        w.txo[funding] = {addr: [(1, 800, False)]}
+        w.txi[spending] = {addr: [(funding + ':1', 800)]}
+        w.storage.put('synchronizer_retired_change_scripthashes', ['55' * 32])
+        w.save_transactions(write=True)
+        return addr, wallet.Wallet(WalletStorage(self.wallet_path))
+
+    def test_spend_without_received_coin_clears_history_on_load(self):
+        # History has the spend but not the transaction that paid the coin.
+        addr, w = self._save_spend(lambda funding, spending: [spending])
+        self.assertEqual({}, w.get_addr_utxo(addr))
+        self.assertEqual({}, w.storage.get('addr_history'))
+        self.assertEqual([], w.storage.get('synchronizer_retired_change_scripthashes'))
+
+    def test_consistent_spend_keeps_history_on_load(self):
+        addr, w = self._save_spend(lambda funding, spending: [funding, spending])
+        self.assertEqual({}, w.get_addr_utxo(addr))
+        self.assertEqual(2, len(w.get_address_history(addr)))
+        self.assertEqual(['55' * 32], w.storage.get('synchronizer_retired_change_scripthashes'))
+
     def test_add_tx_to_history_invalidates_balance(self):
         text = 'qr2q6aadv6nxmqwjt8qmax76yqp09mlqzq5jsz5fe9'
         w = restore_wallet_from_text(text, path=self.wallet_path, config=self.config)['wallet']
