@@ -847,10 +847,10 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         """Returns (address, 'txid:n') for the first saved spend of a coin that
         the address's history does not show it receiving, or None."""
         for addr in addrs:
-            received, spent = self.get_addr_io(addr)
-            for ser in spent:
-                if ser not in received:
-                    return addr, ser
+            received, spent = self.get_addr_io(addr, sets_only=True)
+            spends_not_received = spent - received
+            if spends_not_received:
+                return addr, next(iter(spends_not_received))
         return None
 
     def basename(self):
@@ -1358,8 +1358,18 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         return self.TxInfo3(tx_hash, status, label, can_broadcast, amount, fee, height, conf, timestamp, exp_n,
                             status_enum, input_token_data)
 
-    def get_addr_io(self, address):
+    def get_addr_io(self, address, *, sets_only=False):
+        """Returns (received, sent) for address. With sets_only, returns only
+        the two sets of 'txid:n' keys."""
         h = self.get_address_history(address)
+        if sets_only:
+            received = {f'{tx_hash}:{n}'
+                        for tx_hash, _ in h
+                        for n, _v, _cb in self.txo.get(tx_hash, {}).get(address, ())}
+            sent = {txi
+                    for tx_hash, _ in h
+                    for txi, _v in self.txi.get(tx_hash, {}).get(address, ())}
+            return received, sent
         received = {}
         sent = {}
         for tx_hash, height in h:
