@@ -830,9 +830,28 @@ class Abstract_Wallet(PrintError, SPVDelegate):
                 if tx is not None:
                     self.add_transaction(tx_hash, tx)
                     save = True
+
+        stale = self._find_spend_without_coin(my_addrs)
+        if stale:
+            # The saved history is inconsistent; download it again from the server.
+            self.print_error("history spends a coin it never received:", *stale, "- clearing history")
+            self.clear_history()
+            # Let the synchronizer subscribe to retired change addresses again.
+            self.storage.put('synchronizer_retired_change_scripthashes', [])
+            save = True
         if save:
             self.save_transactions()
             self.cashacct.save()
+
+    def _find_spend_without_coin(self, addrs):
+        """Returns (address, 'txid:n') for the first saved spend of a coin that
+        the address's history does not show it receiving, or None."""
+        for addr in addrs:
+            received, spent = self.get_addr_io(addr, sets_only=True)
+            spends_not_received = spent - received
+            if spends_not_received:
+                return addr, next(iter(spends_not_received))
+        return None
 
     def basename(self):
         return os.path.basename(self.storage.path) if self.storage.path else f"memory:{id(self.storage)}"
@@ -1339,8 +1358,18 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         return self.TxInfo3(tx_hash, status, label, can_broadcast, amount, fee, height, conf, timestamp, exp_n,
                             status_enum, input_token_data)
 
-    def get_addr_io(self, address):
+    def get_addr_io(self, address, *, sets_only=False):
+        """Returns (received, sent) for address. With sets_only, returns only
+        the two sets of 'txid:n' keys."""
         h = self.get_address_history(address)
+        if sets_only:
+            received = {f'{tx_hash}:{n}'
+                        for tx_hash, _ in h
+                        for n, _v, _cb in self.txo.get(tx_hash, {}).get(address, ())}
+            sent = {txi
+                    for tx_hash, _ in h
+                    for txi, _v in self.txi.get(tx_hash, {}).get(address, ())}
+            return received, sent
         received = {}
         sent = {}
         for tx_hash, height in h:
