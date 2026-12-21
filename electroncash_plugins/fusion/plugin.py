@@ -513,7 +513,8 @@ class FusionPlugin(BasePlugin):
                 del wallet._fusions_auto
                 del wallet._cashfusion_is_fuz_txid_cache
                 del wallet._cashfusion_address_cache
-                delattr(wallet, '_cashfusion_address_cache_negative', None)
+                if hasattr(wallet, '_cashfusion_address_cache_negative'):
+                    del wallet._cashfusion_address_cache_negative
         except AttributeError:
             pass
         return [f for f in fusions if f.is_alive()]
