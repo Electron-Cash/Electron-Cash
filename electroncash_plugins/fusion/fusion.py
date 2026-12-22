@@ -59,6 +59,8 @@ import threading
 import time
 import weakref
 from collections import defaultdict
+from contextlib import ExitStack
+import math
 from math import ceil
 
 # used for tagging fusions in a way privately derived from wallet name
@@ -103,6 +105,11 @@ def can_fuse_to(wallet):
 # not cryptographically secure!
 # we only use it to generate a few floating point numbers, with cryptographically secure seed.
 from random import Random
+
+def max_random_output_draw(scale):
+    """Exact maximum `ceil(rng.expovariate(1.0 / scale))` reachable with Python's 53-bit Random."""
+    return ceil(-math.log(math.ldexp(1.0, -53)) / (1.0 / scale))
+
 
 def random_outputs_for_tier(rng, input_amount, scale, offset, max_count, allow_extra_change=False):
     """ Make up to `max_number` random output values, chosen using exponential
@@ -210,42 +217,30 @@ def gen_components(num_blanks, inputs, outputs, feerate):
         comp = pb.Component(blank={})
         components.append((comp, 0))
 
-    # Generate commitments and (partial) proofs
-    resultlist = []
-    sum_nonce = 0
-    sum_amounts = 0
-    for cnum, (comp, commitamount) in enumerate(components):
+    return commit_components(components, pb)
+
+
+def commit_components(components, messages):
+    """Commit (component, contribution) pairs and return the partial proofs in commitment order."""
+    results = []
+    sum_nonce = sum_amounts = 0
+    for index, (comp, amount) in enumerate(components):
         salt = secrets.token_bytes(32)
         comp.salt_commitment = sha256(salt)
-        compser = comp.SerializeToString()
+        blob = comp.SerializeToString()
+        point = Protocol.PEDERSEN.commit(amount)
+        sum_nonce += point.nonce
+        sum_amounts += amount
 
-        pedersencommitment = Protocol.PEDERSEN.commit(commitamount)
-        sum_nonce += pedersencommitment.nonce
-        sum_amounts += commitamount
+        privkey, _, pubkey = gen_keypair()
+        commitment = messages.InitialCommitment(salted_component_hash=sha256(salt + blob),
+                                                amount_commitment=point.P_uncompressed,
+                                                communication_key=pubkey)
+        proof = messages.Proof(salt=salt, pedersen_nonce=int(point.nonce).to_bytes(32, 'big'))
+        results.append((commitment.SerializeToString(), index, blob, proof, privkey))
 
-        privkey, pubkeyU, pubkeyC = gen_keypair()
-
-        commitment = pb.InitialCommitment()
-        commitment.salted_component_hash = sha256(salt+compser)
-        commitment.amount_commitment = pedersencommitment.P_uncompressed
-        commitment.communication_key = pubkeyC
-
-        commitser = commitment.SerializeToString()
-
-        proof = pb.Proof()
-        # proof.component_idx = <to be filled in later>
-        proof.salt = salt
-        proof.pedersen_nonce = int(pedersencommitment.nonce).to_bytes(32, 'big')
-
-        resultlist.append((commitser, cnum, compser, proof, privkey))
-
-    # Sort by the commitment bytestring, in order to forget the original order.
-    resultlist.sort(key=lambda x:x[0])
-
-    sum_nonce = sum_nonce % pedersen.order
-    pedersen_total_nonce = int(sum_nonce).to_bytes(32, 'big')
-
-    return zip(*resultlist), sum_amounts, pedersen_total_nonce
+    results.sort(key=lambda row: row[0])
+    return zip(*results), sum_amounts, int(sum_nonce % pedersen.order).to_bytes(32, 'big')
 
 
 class Fusion(threading.Thread, PrintError):
@@ -263,7 +258,14 @@ class Fusion(threading.Thread, PrintError):
     stopping=False
     stopping_if_not_running=False
     max_outputs = None
+    max_rounds = None  # optional cap on consecutive failed rounds (None = unlimited, alpha13 default)
     status=('setup', None) # will always be 2-tuple; second param has extra details
+    wire = pb
+    protocol_version = Protocol.VERSION  # announced in ClientHello (overridden by TokenFusion)
+    POST_SIGN_RECONCILE_WAIT = 5.0
+
+    # Subclasses (e.g. TokenFusion) require all selected inputs to remain confirmed.
+    require_confirmed_inputs = False
 
     def __init__(self, plugin, target_wallet, server_host, server_port, server_ssl, tor_host, tor_port):
         super().__init__()
@@ -291,6 +293,21 @@ class Fusion(threading.Thread, PrintError):
         self.distinct_inputs = 0
         self.roundcount = 0
         self.txid = None  # set iff completed ok
+        self._signed_txid = None  # exact signed txid once signatures are assembled
+        self._signatures_sent = False  # True while signatures were submitted and round outcome is uncertain
+        self._sig_gate_lock = threading.Lock()
+        self._sig_gate_cond = threading.Condition(self._sig_gate_lock)
+        self._sig_gate_open = False
+        self._sig_inflight = 0
+        self._sig_inflight_conns = {}
+        self._comp_gate_lock = threading.Lock()
+        self._comp_gate_cond = threading.Condition(self._comp_gate_lock)
+        self._comp_gate_open = False
+        self._comp_inflight = 0
+        self._comp_inflight_conns = {}
+        self._transport_lock = threading.Lock()
+        self._stop_lock = threading.RLock()
+        self._checked_history_gen = {}  # wallet -> last observed _tx_history_generation
 
     @property
     def strong_plugin(self):
@@ -301,9 +318,9 @@ class Fusion(threading.Thread, PrintError):
 
         - coins: dict of {(prevout_hash, prevout_n): (bytes pubkey, integer value in sats)}
 
-        - keypairs: dict of {hex pubkey: bytes privkey}
+        - keypairs: dict of {hex pubkey: (32-byte secret, compressed_bool)}
         """
-        assert self.status[0] == 'setup'
+        assert self.status[0] in ('setup', 'connecting')  # (connecting: once the server's parameters are known)
         for hpub, priv in keypairs.items():
             assert isinstance(hpub, str)
             assert isinstance(priv, tuple) and len(priv) == 2
@@ -332,6 +349,12 @@ class Fusion(threading.Thread, PrintError):
             raise RuntimeError("too many source wallets")
         if not hasattr(wallet, 'cashfusion_tag'):
             wallet.cashfusion_tag = sha256(tag_seed + wallet.diagnostic_name().encode())[:20]
+        from . import token_wallet
+        identities = token_wallet.identity_outpoints(wallet)
+        coins = list(coins)
+        for c in coins:
+            if (c['prevout_hash'], c['prevout_n']) in identities:
+                raise FusionError('a BCMR token identity output cannot be fused')
         xpubkeys_set = set()
         for c in coins:
             wallet.add_input_info(c)
@@ -368,10 +391,20 @@ class Fusion(threading.Thread, PrintError):
         self.notify_coins_ui(wallet)
 
     def check_coins(self):
+        from . import token_wallet
+        checked_gen = getattr(self, '_checked_history_gen', None)
+        require_conf = getattr(self, 'require_confirmed_inputs', False)
         for wallet, (coins, mytxids, checked_txids) in self.source_wallet_info.items():
             with wallet.lock:
-                wallet_txids = frozenset(wallet.transactions.keys())
-                txids_to_scan = wallet_txids.difference(checked_txids)
+                hist_gen = getattr(wallet, '_tx_history_generation', 0)
+                if checked_gen is not None and checked_gen.get(wallet) != hist_gen:
+                    checked_txids.clear()
+                    checked_gen[wallet] = hist_gen
+                wallet_keys = wallet.transactions.keys()
+                if hist_gen > 0 and checked_gen is not None and len(wallet_keys) == len(checked_txids):
+                    txids_to_scan = ()
+                else:
+                    txids_to_scan = wallet_keys - checked_txids
                 for txid in txids_to_scan:
                     txi = wallet.txi.get(txid, None)
                     if not txi:
@@ -381,11 +414,63 @@ class Fusion(threading.Thread, PrintError):
                     if spent:
                         raise FusionError(f"input spent: {spent.pop()} spent in {txid}")
 
-            checked_txids.update(txids_to_scan)
+                identities = token_wallet.identity_outpoints(wallet)
+                get_tx_height = getattr(wallet, 'get_tx_height', None) if require_conf else None
+                perm_frozen = getattr(wallet, 'frozen_coins', ())
+                frozen_addrs = getattr(wallet, 'frozen_addresses', ())
+                is_immature_cb = getattr(wallet, 'is_coinbase_height_immature', None)
+                mempool_height = wallet.get_local_height() + 1 if (is_immature_cb is not None and hasattr(wallet, 'get_local_height')) else None
+                get_addr_utxo = getattr(wallet, 'get_addr_utxo', None)
+                addr_utxo_ops = {}
+                for coin_str in coins:
+                    txid, n_str = coin_str.rsplit(':', 1)
+                    n = int(n_str)
+                    if (txid, n) in identities:
+                        raise FusionError(f"input is a BCMR token identity output: {coin_str}")
+                    if coin_str in perm_frozen:
+                        raise FusionError(f"input frozen: {coin_str}")
+                    owner_addr = None
+                    is_cb = False
+                    if hasattr(wallet, 'txo'):
+                        txo_addrs = wallet.txo.get(txid)
+                        if txo_addrs:
+                            for addr, outs in txo_addrs.items():
+                                for idx, _v, cb_flag in outs:
+                                    if idx == n:
+                                        owner_addr = addr
+                                        is_cb = bool(cb_flag)
+                                        break
+                                if owner_addr is not None:
+                                    break
+                        if owner_addr is None:
+                            raise FusionError(f"input missing: {coin_str}")
+                        if owner_addr in frozen_addrs:
+                            raise FusionError(f"input address frozen: {coin_str}")
+                        if get_addr_utxo is not None:
+                            live_ops = addr_utxo_ops.get(owner_addr)
+                            if live_ops is None:
+                                live_ops = {f"{u['prevout_hash']}:{u['prevout_n']}"
+                                            for u in get_addr_utxo(owner_addr).values()}
+                                addr_utxo_ops[owner_addr] = live_ops
+                            if coin_str not in live_ops:
+                                raise FusionError(f"input spent: {coin_str}")
+                    if get_tx_height is not None:
+                        height_info = get_tx_height(txid)
+                        height = height_info[0] if isinstance(height_info, tuple) else height_info
+                        if not isinstance(height, int) or height <= 0:
+                            raise FusionError(f"input unconfirmed: {coin_str}")
+                        if is_cb and is_immature_cb is not None and mempool_height is not None and is_immature_cb(height, mempool_height):
+                            raise FusionError(f"input coinbase immature: {coin_str}")
+                self._check_extra_coins_locked(wallet, coins, identities)
+                if txids_to_scan:
+                    checked_txids.update(txids_to_scan)
+                missing = mytxids - wallet_keys
+                if missing:
+                    raise FusionError(f"input missing: {missing.pop()}")
 
-            missing = mytxids.difference(wallet_txids)
-            if missing:
-                raise FusionError(f"input missing: {missing.pop()}")
+    def _check_extra_coins_locked(self, wallet, coins, identities):
+        """Subclass hook for additional wallet-state validation under wallet.lock."""
+        pass
 
     def clear_coins(self):
         """ Clear the inputs list and release frozen coins. """
@@ -411,6 +496,14 @@ class Fusion(threading.Thread, PrintError):
                 tup = "Ok" if b else "Error", ''
             strong_plugin.notify_server_status(b, tup)
 
+    def notify_donation_address(self, address):
+        strong_plugin = self.strong_plugin
+        if strong_plugin:
+            strong_plugin.set_remote_donation_address(address)
+
+    def tx_label_prefix(self):
+        return "CashFusion"
+
     def start(self, inactive_timeout = None):
         if inactive_timeout is None:
             self.inactive_time_limit = None
@@ -421,6 +514,7 @@ class Fusion(threading.Thread, PrintError):
 
     def run(self):
         server_connected_and_greeted = False
+        suppress_server_error = False
         try:
             try:
                 compatibility.check()
@@ -430,13 +524,15 @@ class Fusion(threading.Thread, PrintError):
                     and not is_tor_port(self.tor_host, self.tor_port)):
                 raise FusionError(f"Can't connect to Tor proxy at {self.tor_host}:{self.tor_port}")
 
+            suppress_server_error = True
             self.check_stop(running = False)
             self.check_coins()
+            suppress_server_error = False
 
             # Connect to the server
             self.status = ('connecting', '')
             try:
-                self.connection = open_connection(self.server_host, self.server_port, conn_timeout=5.0, default_timeout=5.0, ssl=self.server_ssl)
+                self.connection = self.open_server_connection()
             except OSError as e:
                 self.print_error("Connect failed:", repr(e))
                 sslstr = ' SSL ' if self.server_ssl else ''
@@ -450,6 +546,7 @@ class Fusion(threading.Thread, PrintError):
                 self.notify_server_status(True)
 
                 # In principle we can hook a pause in here -- user can insert coins after seeing server params.
+                self.choose_coins()
 
                 if not self.coins:
                     raise FusionError('Started with no coins')
@@ -466,6 +563,8 @@ class Fusion(threading.Thread, PrintError):
                     # Pool started. Keep running rounds until fail or complete.
                     while True:
                         self.roundcount += 1
+                        if self.max_rounds is not None and self.roundcount > self.max_rounds:
+                            raise FusionError('too many failed rounds')
                         if self.run_round(covert):
                             break
                 finally:
@@ -498,33 +597,198 @@ class Fusion(threading.Thread, PrintError):
             traceback.print_exc(file=sys.stderr)
             self.status = ('failed', 'Exception {}: {}'.format(type(exc).__name__, exc))
         finally:
+            self._close_comp_gate()
+            sigs_exposed = self._close_sig_gate()
             self.clear_coins()
             if self.status[0] != 'complete':
-                for amount, addr in self.outputs:
-                    self.target_wallet.unreserve_change_address(addr)
-                if not server_connected_and_greeted:
+                if not sigs_exposed:
+                    # Only unreserve output addresses if no transaction signatures were ever exposed.
+                    # Once signatures have been distributed, a delayed or third-party broadcast can
+                    # still land on-chain even after a negative result, timeout, or disconnect.
+                    for amount, addr in self.outputs:
+                        self.target_wallet.unreserve_change_address(addr)
+                if (not server_connected_and_greeted and not suppress_server_error
+                        and not (self.stopping or self.stopping_if_not_running)):
                     self.notify_server_status(False, self.status)
 
-    def stop(self, reason = 'stopped', not_if_running = False):
-        if self.stopping:
+    def _ensure_transport_lock(self):
+        lock = getattr(self, '_transport_lock', None)
+        if lock is None:
+            lock = self._transport_lock = threading.Lock()
+        return lock
+
+    @staticmethod
+    def _close_conns(conns):
+        for conn in conns:
+            close_fn = getattr(conn, 'close', None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def _cancel_all_transports(self):
+        """Atomically block new component/signature transport admission and close active sends.
+
+        Uses only leaf `_transport_lock` (never `wallet.lock` or gate condition locks), so
+        hard `Fusion.stop()` can safely run from callers holding `wallet.lock`.
+        """
+        with self._ensure_transport_lock():
+            self._comp_gate_open = False
+            self._sig_gate_open = False
+            conns = []
+            for attr in ('_comp_inflight_conns', '_sig_inflight_conns'):
+                conns_map = getattr(self, attr, None)
+                if conns_map:
+                    conns.extend(conns_map.values() if isinstance(conns_map, dict) else conns_map)
+            self._close_conns(conns)
+
+    def _ensure_comp_gate_cond(self):
+        cond = getattr(self, '_comp_gate_cond', None)
+        if cond is not None:
+            return cond
+        lock = getattr(self, '_comp_gate_lock', None)
+        if lock is None:
+            lock = self._comp_gate_lock = threading.Lock()
+        cond = self._comp_gate_cond = threading.Condition(lock)
+        if not hasattr(self, '_comp_inflight'):
+            self._comp_inflight = 0
+        if not hasattr(self, '_comp_inflight_conns'):
+            self._comp_inflight_conns = {}
+        return cond
+
+    def _close_comp_gate(self, drain_timeout=None):
+        """Close component admission and cancel/drain any in-flight component sends without disturbing idle sockets."""
+        comp_gate_lock = getattr(self, '_comp_gate_lock', None)
+        if comp_gate_lock is None:
+            with self._ensure_transport_lock():
+                self._comp_gate_open = False
             return
-        if not_if_running:
-            if self.stopping_if_not_running:
+        cond = getattr(self, '_comp_gate_cond', None)
+        ctx = cond if cond is not None else comp_gate_lock
+        if drain_timeout is None:
+            drain_timeout = Protocol.COVERT_SUBMIT_TIMEOUT
+        tlock = self._ensure_transport_lock()
+        with ctx:
+            with tlock:
+                self._comp_gate_open = False
+                if getattr(self, '_comp_inflight', 0) > 0:
+                    conns_map = getattr(self, '_comp_inflight_conns', {})
+                    self._close_conns(tuple(conns_map.values() if isinstance(conns_map, dict) else conns_map))
+            if cond is not None and getattr(self, '_comp_inflight', 0) > 0:
+                deadline = time.monotonic() + drain_timeout
+                while getattr(self, '_comp_inflight', 0) > 0:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    if not cond.wait(rem):
+                        break
+            if getattr(self, '_comp_inflight', 0) > 0:
+                with tlock:
+                    conns_map = getattr(self, '_comp_inflight_conns', {})
+                    self._close_conns(tuple(conns_map.values() if isinstance(conns_map, dict) else conns_map))
+
+    def _ensure_sig_gate_cond(self):
+        cond = getattr(self, '_sig_gate_cond', None)
+        if cond is not None:
+            return cond
+        lock = getattr(self, '_sig_gate_lock', None)
+        if lock is None:
+            lock = self._sig_gate_lock = threading.Lock()
+        cond = self._sig_gate_cond = threading.Condition(lock)
+        if not hasattr(self, '_sig_inflight'):
+            self._sig_inflight = 0
+        if not hasattr(self, '_sig_inflight_conns'):
+            self._sig_inflight_conns = {}
+        return cond
+
+    def _close_sig_gate(self, drain_timeout=None):
+        """Close signature admission, cancel/drain any in-flight transport sends, and return exposure state."""
+        sig_gate_lock = getattr(self, '_sig_gate_lock', None)
+        if sig_gate_lock is None:
+            with self._ensure_transport_lock():
+                self._sig_gate_open = False
+            return bool(getattr(self, '_signatures_sent', False)
+                        or self._signed_txid is not None
+                        or getattr(self, '_sig_inflight', 0) > 0)
+        cond = getattr(self, '_sig_gate_cond', None)
+        ctx = cond if cond is not None else sig_gate_lock
+        if drain_timeout is None:
+            drain_timeout = Protocol.COVERT_SUBMIT_TIMEOUT
+        tlock = self._ensure_transport_lock()
+        with ctx:
+            with tlock:
+                self._sig_gate_open = False
+                if getattr(self, '_sig_inflight', 0) > 0:
+                    conns_map = getattr(self, '_sig_inflight_conns', {})
+                    self._close_conns(tuple(conns_map.values() if isinstance(conns_map, dict) else conns_map))
+            if cond is not None and getattr(self, '_sig_inflight', 0) > 0:
+                deadline = time.monotonic() + drain_timeout
+                while getattr(self, '_sig_inflight', 0) > 0:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    if not cond.wait(rem):
+                        break
+            if getattr(self, '_sig_inflight', 0) > 0:
+                with tlock:
+                    conns_map = getattr(self, '_sig_inflight_conns', {})
+                    self._close_conns(tuple(conns_map.values() if isinstance(conns_map, dict) else conns_map))
+            return bool(getattr(self, '_signatures_sent', False)
+                        or self._signed_txid is not None
+                        or getattr(self, '_sig_inflight', 0) > 0)
+
+    def stop(self, reason = 'stopped', not_if_running = False):
+        lock = getattr(self, '_stop_lock', None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if not_if_running:
+                if self.stopping or self.stopping_if_not_running:
+                    return
+                self.stop_reason = reason
+                self.stopping_if_not_running = True
                 return
-            self.stop_reason = reason
-            self.stopping_if_not_running = True
-        else:
-            self.stop_reason = reason
-            self.stopping = True
-        # note the reason is only overwritten if we were not already stopping this way.
+            if not self.stopping:
+                self.stop_reason = reason
+                self.stopping = True
+            # note the reason is only overwritten if we were not already stopping this way.
+        finally:
+            if lock is not None:
+                lock.release()
+        # Hard stop: serialize gate closure and active transport cancellation before returning.
+        self._cancel_all_transports()
 
     def check_stop(self, running=True):
         """ Gets called occasionally from fusion thread to allow a stop point. """
-        if self.stopping or (not running and self.stopping_if_not_running):
+        lock = getattr(self, '_stop_lock', None)
+        if lock is not None:
+            with lock:
+                if self.stopping or (not running and self.stopping_if_not_running):
+                    raise FusionError(self.stop_reason)
+        elif self.stopping or (not running and self.stopping_if_not_running):
             raise FusionError(self.stop_reason)
 
+    def _begin_running(self, status_msg='Setting up Tor connections'):
+        """Atomically honor any pending soft-stop ONCE when transitioning from waiting to running.
+
+        If already in the 'running' state, only hard stops (`running=True`) are enforced.
+        """
+        lock = getattr(self, '_stop_lock', None)
+        if lock is not None:
+            with lock:
+                already_running = self.status[0] == 'running'
+                if self.stopping or (not already_running and self.stopping_if_not_running):
+                    raise FusionError(self.stop_reason)
+                self.status = ('running', status_msg)
+        else:
+            already_running = self.status[0] == 'running'
+            if self.stopping or (not already_running and self.stopping_if_not_running):
+                raise FusionError(self.stop_reason)
+            self.status = ('running', status_msg)
+
     def recv(self, *expected_msg_names, timeout=None):
-        submsg, mtype = recv_pb(self.connection, pb.ServerMessage, 'error', *expected_msg_names, timeout=timeout)
+        submsg, mtype = recv_pb(self.connection, self.wire.ServerMessage, 'error', *expected_msg_names, timeout=timeout)
 
         if mtype == 'error':
             raise FusionError('server error: {!r}'.format(submsg.message))
@@ -532,22 +796,24 @@ class Fusion(threading.Thread, PrintError):
         return submsg
 
     def send(self, submsg, timeout=None):
-        send_pb(self.connection, pb.ClientMessage, submsg, timeout=timeout)
+        # Token rounds also use unmodified alpha13 submessages.
+        wrapper = self.wire.ClientMessage
+        if submsg.DESCRIPTOR not in wrapper._messagedescriptor_names:
+            wrapper = pb.ClientMessage
+        send_pb(self.connection, wrapper, submsg, timeout=timeout)
 
     ## Rough phases of protocol
 
     def greet(self,):
         self.print_error('greeting server')
-        self.send(pb.ClientHello(version=Protocol.VERSION, genesis_hash=get_current_genesis_hash()))
-        reply = self.recv('serverhello')
+        self.send(pb.ClientHello(version=self.protocol_version, genesis_hash=get_current_genesis_hash()))
+        reply = self.server_hello = self.recv('serverhello')
         self.num_components = reply.num_components
         self.component_feerate = reply.component_feerate
         self.min_excess_fee = reply.min_excess_fee
         self.max_excess_fee = reply.max_excess_fee
         self.available_tiers = tuple(reply.tiers)
-        strong_plugin = self.strong_plugin
-        if strong_plugin:
-            strong_plugin.set_remote_donation_address(reply.donation_address)
+        self.notify_donation_address(reply.donation_address)
 
         # Enforce some sensible limits, in case server is crazy
         if self.component_feerate > MAX_COMPONENT_FEERATE:
@@ -747,6 +1013,8 @@ class Fusion(threading.Thread, PrintError):
                 self.status = ('waiting', tiers_string)
 
         assert isinstance(msg, pb.FusionBegin)
+        self._begin_running('Preparing fusion round')
+        self.check_coins()
         # Record the time we got FusionBegin. Later in run_round we will check that the
         # first round comes at a very particular time relative to this message.
         self.t_fusionbegin = time.monotonic()
@@ -772,7 +1040,7 @@ class Fusion(threading.Thread, PrintError):
         self.print_error(f"starting fusion rounds at tier {self.tier}: {len(self.inputs)} inputs and {len(self.outputs)} outputs")
 
     def start_covert(self, ):
-        self.status = ('running', 'Setting up Tor connections')
+        self._begin_running('Setting up Tor connections')
         try:
             covert_domain = self.covert_domain_b.decode('ascii')
         except:
@@ -798,6 +1066,70 @@ class Fusion(threading.Thread, PrintError):
             raise
 
         return covert
+
+    # --- Protocol hooks (overridden by TokenFusion) ---
+
+    def open_server_connection(self):
+        return open_connection(self.server_host, self.server_port, conn_timeout=5.0, default_timeout=5.0, ssl=self.server_ssl)
+
+    def choose_coins(self):
+        """Called when the server has been greeted and its parameters are known,
+        before the coins are looked at. A subclass may add its coins here."""
+
+    def funds_recheck(self):
+        """ Safety against funds loss: re-check our calculations for consistency and
+        impose sanity limits. Returns (sum of my inputs, my total fee, my excess fee). """
+        input_fees = sum(component_fee(size_of_input(p), self.component_feerate) for (_,_), (p,v) in self.inputs)
+        output_fees = len(self.outputs) * component_fee(34, self.component_feerate)
+        sum_in = sum(amt for (_, _), (pub, amt) in self.inputs)
+        sum_out = sum(amt for amt, addr in self.outputs)
+        total_fee = sum_in - sum_out
+        excess_fee = total_fee - input_fees - output_fees
+        safeties = (
+                sum_in     == self.safety_sum_in,
+                excess_fee == self.safety_excess_fee,
+                excess_fee <= MAX_EXCESS_FEE,
+                total_fee  <= MAX_FEE,
+                )
+        if not all(safeties):
+            # Don't use assert for funds-loss check. We want this check active always.
+            raise RuntimeError(f"(BUG!) Funds re-check failed -- aborting for safety. {safeties}")
+        return sum_in, total_fee, excess_fee
+
+    def gen_components(self, num_blanks):
+        return gen_components(num_blanks, self.inputs, self.outputs, self.component_feerate)
+
+    def check_commitments(self, all_commitments, mycommitments):
+        """ A look at the full commitment list before components/blame. Nothing here. """
+
+    def check_components(self, all_components, mycomponents, all_commitments):
+        """ A look at the shared component list before signing anything. Nothing here.
+        (TODO: check the components list and see if there are enough inputs/outputs
+        for there to be significant privacy.) """
+
+    def check_components_for_blame(self, all_components, mycomponents, all_commitments):
+        """ A sanity check on the shared component list when skip_signatures is True, before sending MyProofsList. """
+
+    def find_duplicate_outpoints(self, all_components):
+        """ Return set of duplicated (prev_txid, prev_index) outpoints in all_components to report during blame. """
+        return set()
+
+    def tx_from_components(self, all_components, session_hash):
+        return tx_from_components(all_components, session_hash)
+
+    def tx_sighash(self, tx, i):
+        return sha256(sha256(bytes.fromhex(tx.serialize_preimage(i, 0x41, use_cache = True))))
+
+    def tx_sighash_type(self):
+        return 0x41
+
+    def validate_proof(self, proofblob, commitment, all_components, bad_components):
+        return validate_proof_internal(proofblob, commitment, all_components, bad_components, self.component_feerate)
+
+    def check_input(self, inpcomp, timeout=5):
+        check_input_electrumx(self.network, inpcomp, timeout=timeout)
+
+    # ---
 
     def run_round(self, covert):
         self.status = ('running', 'Starting round {}'.format(self.roundcount))
@@ -825,23 +1157,7 @@ class Fusion(threading.Thread, PrintError):
 
         self.print_error(f"round starting at {time.time()}")
 
-        # Safety against funds loss: re-check our calculations for consistency and
-        # impose sanity limits.
-        input_fees = sum(component_fee(size_of_input(p), self.component_feerate) for (_,_), (p,v) in self.inputs)
-        output_fees = len(self.outputs) * component_fee(34, self.component_feerate)
-        sum_in = sum(amt for (_, _), (pub, amt) in self.inputs)
-        sum_out = sum(amt for amt, addr in self.outputs)
-        total_fee = sum_in - sum_out
-        excess_fee = total_fee - input_fees - output_fees
-        safeties = (
-                sum_in     == self.safety_sum_in,
-                excess_fee == self.safety_excess_fee,
-                excess_fee <= MAX_EXCESS_FEE,
-                total_fee  <= MAX_FEE,
-                )
-        if not all(safeties):
-            # Don't use assert for funds-loss check. We want this check active always.
-            raise RuntimeError(f"(BUG!) Funds re-check failed -- aborting for safety. {safeties}")
+        sum_in, total_fee, excess_fee = self.funds_recheck()
 
         round_pubkey = msg.round_pubkey
 
@@ -850,7 +1166,7 @@ class Fusion(threading.Thread, PrintError):
             raise FusionError('blind nonce miscount')
 
         num_blanks = self.num_components - len(self.inputs) - len(self.outputs)
-        (mycommitments, mycomponentslots, mycomponents, myproofs, privkeys), pedersen_amount, pedersen_nonce = gen_components(num_blanks, self.inputs, self.outputs, self.component_feerate)
+        (mycommitments, mycomponentslots, mycomponents, myproofs, privkeys), pedersen_amount, pedersen_nonce = self.gen_components(num_blanks)
 
         assert excess_fee == pedersen_amount # sanity check that we didn't mess up the above
         assert len(set(mycomponents)) == len(mycomponents) # no duplicates
@@ -873,9 +1189,13 @@ class Fusion(threading.Thread, PrintError):
                                   ))
 
         msg = self.recv('blindsigresponses', timeout=Protocol.T_START_COMPS)
-        assert len(msg.scalars) == len(blindsigrequests)
-        blindsigs = [r.finalize(sbytes, check=True)
-                     for r,sbytes in zip(blindsigrequests, msg.scalars)]
+        if len(msg.scalars) != len(blindsigrequests):
+            raise FusionError('blind sig response miscount')
+        try:
+            blindsigs = [r.finalize(sbytes, check=True)
+                         for r, sbytes in zip(blindsigrequests, msg.scalars)]
+        except (ValueError, RuntimeError, AssertionError) as e:
+            raise FusionError(f'bad blind signature from server: {e}') from e
 
         # sleep until the covert component phase really starts, to catch covert connection failures.
         remtime = Protocol.T_START_COMPS - covert_clock()
@@ -890,6 +1210,9 @@ class Fusion(threading.Thread, PrintError):
         # (This also is our first call to check_connected.)
         covert.check_connected()
         self.check_coins()
+        max_comp_lag = min(1.0, 0.25 * Protocol.COVERT_SUBMIT_WINDOW)
+        if covert_clock() - Protocol.T_START_COMPS > max_comp_lag:
+            raise FusionError('Component preparation missed covert submission window.')
 
         ### Start covert component submissions
         self.print_error("starting covert component submission")
@@ -901,39 +1224,104 @@ class Fusion(threading.Thread, PrintError):
         # then it would be a leak to have them all drop at once.
         covert.set_stop_time(covert_T0 + Protocol.T_START_CLOSE)
 
+        comp_gate_cond = self._ensure_comp_gate_cond()
+        comp_inflight_conns = self._comp_inflight_conns
+
+        def _authorize_component_send(scheduled_time=None):
+            with comp_gate_cond:
+                self.check_stop(running=True)
+                if not getattr(self, '_comp_gate_open', False):
+                    raise FusionError('session ended before component submission')
+                if covert.stopping:
+                    raise FusionError('covert submitter stopped')
+                now = time.monotonic()
+                if scheduled_time is not None and now - scheduled_time > max_comp_lag:
+                    raise FusionError('component submission window missed')
+                if now - covert_T0 > Protocol.TS_EXPECTING_COVERT_COMPONENTS:
+                    raise FusionError('component submission window missed')
+
+            def _dispatch_component(do_send, connection=None):
+                tlock = self._ensure_transport_lock()
+                with comp_gate_cond:
+                    with tlock:
+                        self.check_stop(running=True)
+                        if not getattr(self, '_comp_gate_open', False):
+                            raise FusionError('session ended before component submission')
+                        if covert.stopping:
+                            raise FusionError('covert submitter stopped')
+                        now_d = time.monotonic()
+                        if scheduled_time is not None and now_d - scheduled_time > max_comp_lag:
+                            raise FusionError('component submission window missed')
+                        if now_d - covert_T0 > Protocol.TS_EXPECTING_COVERT_COMPONENTS:
+                            raise FusionError('component submission window missed')
+                        self._comp_inflight = getattr(self, '_comp_inflight', 0) + 1
+                        if connection is not None:
+                            comp_inflight_conns[id(connection)] = connection
+                try:
+                    self.check_stop(running=True)
+                    if not getattr(self, '_comp_gate_open', False):
+                        raise FusionError('session ended before component submission')
+                    if covert.stopping:
+                        raise FusionError('covert submitter stopped')
+                    now_d = time.monotonic()
+                    if scheduled_time is not None and now_d - scheduled_time > max_comp_lag:
+                        raise FusionError('component submission window missed')
+                    if now_d - covert_T0 > Protocol.TS_EXPECTING_COVERT_COMPONENTS:
+                        raise FusionError('component submission window missed')
+                    do_send()
+                finally:
+                    with comp_gate_cond:
+                        with tlock:
+                            self._comp_inflight = max(0, getattr(self, '_comp_inflight', 1) - 1)
+                            if connection is not None:
+                                comp_inflight_conns.pop(id(connection), None)
+                        if self._comp_inflight == 0:
+                            comp_gate_cond.notify_all()
+
+            return _dispatch_component
+
         # Schedule covert submissions.
         messages = [None] * len(mycomponents)
         for i, (comp, sig) in enumerate(zip(mycomponents, blindsigs)):
             messages[mycomponentslots[i]] = pb.CovertComponent(round_pubkey = round_pubkey, signature = sig, component = comp)
         assert all(messages)
-        covert.schedule_submissions(covert_T0 + Protocol.T_START_COMPS, messages)
-
-        # While submitting, we download the (large) full commitment list.
-        msg = self.recv('allcommitments', timeout=Protocol.T_START_SIGS)
-        all_commitments = tuple(msg.initial_commitments)
-
-        # Quick check on the commitment list.
-        if len(set(all_commitments)) != len(all_commitments):
-            raise FusionError('Commitments list includes duplicates.')
+        with comp_gate_cond:
+            with self._ensure_transport_lock():
+                self.check_stop(running=True)
+                self._comp_gate_open = True
         try:
-            my_commitment_idxes = [all_commitments.index(c) for c in mycommitments]
-        except ValueError:
-            raise FusionError('One or more of my commitments missing.')
+            covert.schedule_submissions(covert_T0 + Protocol.T_START_COMPS, messages,
+                                        pre_submit=_authorize_component_send)
 
-        remtime = Protocol.T_START_SIGS - covert_clock()
-        if remtime < 0:
-            raise FusionError('took too long to download commitments list')
+            # While submitting, we download the (large) full commitment list.
+            msg = self.recv('allcommitments', timeout=Protocol.T_START_SIGS)
+            all_commitments = tuple(msg.initial_commitments)
 
-        # Once all components are received, the server shares them with us:
-        msg = self.recv('sharecovertcomponents', timeout=Protocol.T_START_SIGS)
-        all_components = tuple(msg.components)
-        skip_signatures = bool(msg.skip_signatures)
+            # Quick check on the commitment list.
+            if len(set(all_commitments)) != len(all_commitments):
+                raise FusionError('Commitments list includes duplicates.')
+            try:
+                my_commitment_idxes = [all_commitments.index(c) for c in mycommitments]
+            except ValueError:
+                raise FusionError('One or more of my commitments missing.')
+            self.check_commitments(all_commitments, mycommitments)
 
-        # Critical check on server's response timing.
-        if covert_clock() > Protocol.T_START_SIGS:
-            raise FusionError('Shared components message arrived too slowly.')
+            remtime = Protocol.T_START_SIGS - covert_clock()
+            if remtime < 0:
+                raise FusionError('took too long to download commitments list')
 
-        covert.check_done()
+            # Once all components are received, the server shares them with us:
+            msg = self.recv('sharecovertcomponents', timeout=Protocol.T_START_SIGS)
+            all_components = tuple(msg.components)
+            skip_signatures = bool(msg.skip_signatures)
+
+            # Critical check on server's response timing.
+            if covert_clock() > Protocol.T_START_SIGS:
+                raise FusionError('Shared components message arrived too slowly.')
+
+            covert.check_done()
+        finally:
+            self._close_comp_gate()
 
         # Find my components
         try:
@@ -942,8 +1330,10 @@ class Fusion(threading.Thread, PrintError):
             raise FusionError('One or more of my components missing.')
 
 
-        # TODO: check the components list and see if there are enough inputs/outputs
-        # for there to be significant privacy.
+        if not skip_signatures:
+            self.check_components(all_components, mycomponents, all_commitments)
+        else:
+            self.check_components_for_blame(all_components, mycomponents, all_commitments)
 
 
         # The session hash includes all relevant information that the server
@@ -963,7 +1353,7 @@ class Fusion(threading.Thread, PrintError):
             if len(set(all_components)) != len(all_components):
                 raise FusionError('Server component list includes duplicates.')
 
-            tx, input_indices = tx_from_components(all_components, session_hash)
+            tx, input_indices = self.tx_from_components(all_components, session_hash)
 
             # iterate over my inputs and sign them
             # We don't use tx.sign() here since:
@@ -980,58 +1370,180 @@ class Fusion(threading.Thread, PrintError):
                 except ValueError:
                     continue # not my input
                 sec, compressed = self.keypairs[inp['pubkeys'][0]]
-                sighash = sha256(sha256(bytes.fromhex(tx.serialize_preimage(i, 0x41, use_cache = True))))
+                sighash = self.tx_sighash(tx, i)
                 sig = schnorr.sign(sec, sighash)
 
                 messages[mycomponentslots[mycompidx]] = pb.CovertTransactionSignature(txsignature = sig, which_input = i)
-            covert.schedule_submissions(covert_T0 + Protocol.T_START_SIGS, messages)
+            # Revalidate wallet inputs immediately before scheduling signature submission, and
+            # again right before each signature leaves on the wire so late BCMR discoveries,
+            # reorgs, user freezes, hard stops, cleanup, or timing stalls cannot leak signatures.
+            self.check_stop(running=True)
+            self.check_coins()
+            if covert_clock() > Protocol.T_START_SIGS:
+                raise FusionError('Signature preparation missed covert submission window.')
+            max_sig_lag = min(1.0, 0.25 * Protocol.COVERT_SUBMIT_WINDOW)
+            sig_gate_cond = self._ensure_sig_gate_cond()
+            inflight_conns = self._sig_inflight_conns
 
-            # wait for result
-            msg = self.recv('fusionresult', timeout=Protocol.T_EXPECTING_CONCLUSION - Protocol.TS_EXPECTING_COVERT_COMPONENTS)
+            def _authorize_signature_send(scheduled_time=None):
+                now = time.monotonic()
+                if scheduled_time is not None and now - scheduled_time > max_sig_lag:
+                    raise FusionError('signature submission window missed')
+                if now - covert_T0 > Protocol.TS_EXPECTING_COVERT_SIGNATURES:
+                    raise FusionError('signature submission window missed')
+                with sig_gate_cond:
+                    self.check_stop(running=True)
+                    if not getattr(self, '_sig_gate_open', False):
+                        raise FusionError('session ended before signature submission')
+                    if covert.stopping:
+                        raise FusionError('covert submitter stopped')
+                    now = time.monotonic()
+                    if scheduled_time is not None and now - scheduled_time > max_sig_lag:
+                        raise FusionError('signature submission window missed')
+                    if now - covert_T0 > Protocol.TS_EXPECTING_COVERT_SIGNATURES:
+                        raise FusionError('signature submission window missed')
+                    self.check_coins()
+                    self.check_stop(running=True)
+                    if not getattr(self, '_sig_gate_open', False):
+                        raise FusionError('session ended before signature submission')
+                    if covert.stopping:
+                        raise FusionError('covert submitter stopped')
+                    now = time.monotonic()
+                    if scheduled_time is not None and now - scheduled_time > max_sig_lag:
+                        raise FusionError('signature submission window missed')
+                    if now - covert_T0 > Protocol.TS_EXPECTING_COVERT_SIGNATURES:
+                        raise FusionError('signature submission window missed')
 
-            # Critical check on server's response timing.
-            if covert_clock() > Protocol.T_EXPECTING_CONCLUSION:
-                raise FusionError('Fusion result message arrived too slowly.')
+                def _dispatch_signature(do_send, connection=None):
+                    tlock = self._ensure_transport_lock()
+                    wallets = sorted(
+                        (w for w in getattr(self, 'source_wallet_info', ()) if getattr(w, 'lock', None) is not None),
+                        key=id,
+                    )
+                    admitted = False
+                    write_attempted = False
+                    try:
+                        with ExitStack() as wstack:
+                            with sig_gate_cond:
+                                self.check_stop(running=True)
+                                if not getattr(self, '_sig_gate_open', False):
+                                    raise FusionError('session ended before signature submission')
+                                if covert.stopping:
+                                    raise FusionError('covert submitter stopped')
+                                now_d = time.monotonic()
+                                if scheduled_time is not None and now_d - scheduled_time > max_sig_lag:
+                                    raise FusionError('signature submission window missed')
+                                if now_d - covert_T0 > Protocol.TS_EXPECTING_COVERT_SIGNATURES:
+                                    raise FusionError('signature submission window missed')
+                                # Hold all source wallet locks atomically from final eligibility validation
+                                # through transport admission and the bounded send write (releasing before
+                                # recv_pb ack wait) while maintaining strict lock order:
+                                # sig_gate_cond < wallet.lock < _transport_lock < _stop_lock.
+                                for w in wallets:
+                                    wstack.enter_context(w.lock)
+                                self.check_coins()
+                                with tlock:
+                                    self.check_stop(running=True)
+                                    if not getattr(self, '_sig_gate_open', False):
+                                        raise FusionError('session ended before signature submission')
+                                    if covert.stopping:
+                                        raise FusionError('covert submitter stopped')
+                                    now_d = time.monotonic()
+                                    if scheduled_time is not None and now_d - scheduled_time > max_sig_lag:
+                                        raise FusionError('signature submission window missed')
+                                    if now_d - covert_T0 > Protocol.TS_EXPECTING_COVERT_SIGNATURES:
+                                        raise FusionError('signature submission window missed')
+                                    self._sig_inflight = getattr(self, '_sig_inflight', 0) + 1
+                                    if connection is not None:
+                                        inflight_conns[id(connection)] = connection
+                                    admitted = True
+                            # sig_gate_cond and _transport_lock are released; source wallet locks stay
+                            # held through the bounded write so wallet state cannot change before send.
+                            self.check_stop(running=True)
+                            if not getattr(self, '_sig_gate_open', False):
+                                raise FusionError('session ended before signature submission')
+                            if covert.stopping:
+                                raise FusionError('covert submitter stopped')
+                            now_d = time.monotonic()
+                            if scheduled_time is not None and now_d - scheduled_time > max_sig_lag:
+                                raise FusionError('signature submission window missed')
+                            if now_d - covert_T0 > Protocol.TS_EXPECTING_COVERT_SIGNATURES:
+                                raise FusionError('signature submission window missed')
+                            write_attempted = True
+                            self._signatures_sent = True
+                            do_send()
+                    finally:
+                        if admitted:
+                            with sig_gate_cond:
+                                with tlock:
+                                    if write_attempted:
+                                        self._signatures_sent = True
+                                    self._sig_inflight = max(0, getattr(self, '_sig_inflight', 1) - 1)
+                                    if connection is not None:
+                                        inflight_conns.pop(id(connection), None)
+                                if self._sig_inflight == 0:
+                                    sig_gate_cond.notify_all()
 
-            covert.check_done()
+                return _dispatch_signature
+
+            with sig_gate_cond:
+                with self._ensure_transport_lock():
+                    self.check_stop(running=True)
+                    self._sig_gate_open = True
+            try:
+                covert.schedule_submissions(covert_T0 + Protocol.T_START_SIGS, messages,
+                                            pre_submit=_authorize_signature_send)
+                self._signed_txid = None
+
+                # wait for result
+                msg = self.recv('fusionresult', timeout=Protocol.T_EXPECTING_CONCLUSION - Protocol.TS_EXPECTING_COVERT_COMPONENTS)
+
+                # Critical check on server's response timing.
+                if covert_clock() > Protocol.T_EXPECTING_CONCLUSION:
+                    raise FusionError('Fusion result message arrived too slowly.')
+
+                covert.check_done()
+            finally:
+                self._close_sig_gate()
 
             if msg.ok:
                 allsigs = msg.txsignatures
                 # assemble the transaction.
                 if len(allsigs) != len(tx.inputs()):
                     raise FusionError('Server gave wrong number of signatures.')
+                sighash_hex = f'{self.tx_sighash_type():02x}'
                 for i, (sig, inp) in enumerate(zip(allsigs, tx.inputs())):
                     if len(sig) != 64:
                         raise FusionError('server relayed bad signature')
-                    inp['signatures'] = [sig.hex() + '41']
+                    inp['signatures'] = [sig.hex() + sighash_hex]
 
                 assert tx.is_complete()
                 txhex = tx.serialize()
 
-                self.txid = txid = tx.txid()
+                self._signed_txid = self.txid = txid = tx.txid()
                 sum_in_str = format_satoshis(sum_in, num_zeros=8)
                 fee_str = str(total_fee)
                 feeloc = _('fee')
-                label = f"CashFusion {len(self.inputs)}⇢{len(self.outputs)}, {sum_in_str} BCH (−{fee_str} sats {feeloc})"
+                label_body = f"{len(self.inputs)}⇢{len(self.outputs)}, {sum_in_str} BCH (−{fee_str} sats {feeloc})"
                 wallets = set(self.source_wallet_info.keys())
                 wallets.add(self.target_wallet)
                 if len(wallets) > 1:
-                    label += f" {sorted(str(w) for w in self.source_wallet_info.keys())!r} ➡ {str(self.target_wallet)!r}"
+                    label_body += f" {sorted(str(w) for w in self.source_wallet_info.keys())!r} ➡ {str(self.target_wallet)!r}"
                 # If we have any sweep-inputs, should also modify label
                 # If we have any send-outputs, should also modify label
-                def update_wallet_label_in_main_thread_paranoia(wallets, txid, label):
+                def update_wallet_label_in_main_thread_paranoia(wallets, txid, label_body):
                     '''We do it this way because run_hook may be invoked as a
                     result of set_label and that's not well defined if not done
                     in the main (GUI) thread. '''
+                    base_label = f"{self.tx_label_prefix()} {label_body}"
                     for w in wallets:
                         with w.lock:
                             existing_label = w.labels.get(txid, None)
-                            if existing_label is not None:
-                                label = existing_label + '; ' + label
+                            label = (existing_label + '; ' + base_label) if existing_label is not None else base_label
                             w.set_label(txid, label)
 
                 do_in_main_thread(update_wallet_label_in_main_thread_paranoia,
-                                  wallets, txid, label)
+                                  wallets, txid, label_body)
 
                 try:
                     # deep copy here is extra (possibly unnecessary) paranoia to
@@ -1061,6 +1573,8 @@ class Fusion(threading.Thread, PrintError):
                 return True
 
             else:
+                # Keep _signatures_sent=True across negative results/restarts: once signatures
+                # were distributed, exposed output addresses must not be unreserved on failure.
                 bad_components = set(msg.bad_components)
                 if not bad_components.isdisjoint(mycomponent_idxes):
                     self.print_error(f"bad components: {sorted(bad_components)} mine: {sorted(mycomponent_idxes)}")
@@ -1108,9 +1622,28 @@ class Fusion(threading.Thread, PrintError):
 
         self.print_error("receiving proofs")
         msg = self.recv('theirproofslist', timeout = 2 * Protocol.STANDARD_TIMEOUT)
+        max_relayed = len(all_commitments) - len(mycommitments)
+        if len(msg.proofs) > max_relayed:
+            raise FusionError("Server relayed too many proofs")
+        my_commit_set = set(my_commitment_idxes)
+        seen_src_commits = set()
         blames = []
+        pending_blockchain_checks = []
         count_inputs = 0
+        duplicate_outpoints = self.find_duplicate_outpoints(all_components)
+        blame_deadline = time.monotonic() + Protocol.BLAME_VERIFY_TIME
+        # Pass 1 (local crypto only): decrypt and validate all proofs first and immediately emit
+        # duplicate-outpoint attributions so transient ElectrumX failures or slow lookups never
+        # discard or delay cryptographically verified duplicate evidence.
         for i, rp in enumerate(msg.proofs):
+            if time.monotonic() >= blame_deadline:
+                self.print_error("blame verification deadline reached; skipping remaining relayed proofs")
+                break
+            if rp.src_commitment_idx in my_commit_set or rp.src_commitment_idx in seen_src_commits:
+                raise FusionError("Server relayed invalid or duplicate proof source index")
+            seen_src_commits.add(rp.src_commitment_idx)
+            if len(rp.encrypted_proof) > 200:
+                raise FusionError("Server relayed oversized encrypted proof")
             try:
                 privkey = privkeys[rp.dst_key_idx]
                 commitmentblob = all_commitments[rp.src_commitment_idx]
@@ -1128,7 +1661,7 @@ class Fusion(threading.Thread, PrintError):
             except DecodeError:
                 raise FusionError("Server relayed bad commitment")
             try:
-                inpcomp = validate_proof_internal(proofblob, commitment, all_components, bad_components, self.component_feerate)
+                inpcomp = self.validate_proof(proofblob, commitment, all_components, bad_components)
             except ValidationError as e:
                 self.print_error(f"found an erroneous proof: {e.args[0]}")
                 blames.append(pb.Blames.BlameProof(which_proof = i, session_key = skey, blame_reason = e.args[0]))
@@ -1136,14 +1669,31 @@ class Fusion(threading.Thread, PrintError):
 
             if inpcomp is not None:
                 count_inputs += 1
-                try:
-                    check_input_electrumx(self.network, inpcomp)
-                except ValidationError as e:
-                    self.print_error(f"found a bad input [{rp.src_commitment_idx}]: {e.args[0]} ({inpcomp.prev_txid[::-1].hex()}:{inpcomp.prev_index})")
-                    blames.append(pb.Blames.BlameProof(which_proof = i, session_key = skey, blame_reason = 'input does not match blockchain: ' + e.args[0],
+                if (inpcomp.prev_txid, inpcomp.prev_index) in duplicate_outpoints:
+                    self.print_error(f"found a duplicate input [{rp.src_commitment_idx}]: ({inpcomp.prev_txid[::-1].hex()}:{inpcomp.prev_index})")
+                    blames.append(pb.Blames.BlameProof(which_proof = i, session_key = skey,
+                                                       blame_reason = 'duplicate input outpoint',
                                                        need_lookup_blockchain = True))
-                except Exception as e:
-                    self.print_error(f"verified an input internally, but was unable to check it against blockchain: {repr(e)}")
+                else:
+                    pending_blockchain_checks.append((i, rp, skey, inpcomp))
+
+        # Pass 2: perform ElectrumX blockchain verification on remaining non-duplicate inputs.
+        for i, rp, skey, inpcomp in pending_blockchain_checks:
+            rem = blame_deadline - time.monotonic()
+            if rem <= 0:
+                self.print_error("blame verification deadline reached; skipping remaining blockchain lookups")
+                break
+            try:
+                self.check_input(inpcomp, timeout=min(5.0, rem))
+            except ValidationError as e:
+                if blame_deadline - time.monotonic() <= 0:
+                    self.print_error("blame verification deadline reached after lookup; ignoring late blame")
+                    break
+                self.print_error(f"found a bad input [{rp.src_commitment_idx}]: {e.args[0]} ({inpcomp.prev_txid[::-1].hex()}:{inpcomp.prev_index})")
+                blames.append(pb.Blames.BlameProof(which_proof = i, session_key = skey, blame_reason = 'input does not match blockchain: ' + e.args[0],
+                                                   need_lookup_blockchain = True))
+            except Exception as e:
+                self.print_error(f"verified an input internally, but was unable to check it against blockchain: {repr(e)}")
         self.print_error(f"checked {len(msg.proofs)} proofs, {count_inputs} of them inputs")
 
         self.print_error("sending blames")

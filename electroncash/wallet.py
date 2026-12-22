@@ -942,6 +942,7 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         address sets only grow and never shrink and thus the length check
         of is_mine below is sufficient."""
         self._recv_address_set_cached, self._change_address_set_cached = frozenset(), frozenset()
+        self._address_set_generation = getattr(self, '_address_set_generation', 0) + 1
 
     def is_mine(self, address):
         """Note this method assumes that the entire address set is
@@ -1949,6 +1950,7 @@ class Abstract_Wallet(PrintError, SPVDelegate):
             # Unconditionally invoke the SLP handler. Note that it is a fast &
             # cheap no-op if this tx's outputs[0] is not an SLP script.
             self.slp.add_tx(tx_hash, tx)
+            self._tx_history_generation = getattr(self, '_tx_history_generation', 0) + 1
 
     def remove_transaction(self, tx_hash):
         with self.lock:
@@ -2012,6 +2014,7 @@ class Abstract_Wallet(PrintError, SPVDelegate):
             self.cashacct.remove_transaction_hook(tx_hash)
             # inform slp subsystem as well
             self.slp.rm_tx(tx_hash)
+            self._tx_history_generation = getattr(self, '_tx_history_generation', 0) + 1
 
     def receive_tx_callback(self, tx_hash, tx, tx_height):
         self.add_transaction(tx_hash, tx)
@@ -2807,10 +2810,9 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         assert all(x['token_data'] for x in spec.token_utxos.values())
         assert not any(x['token_data'] for x in spec.non_token_utxos.values())
         assert isinstance(spec.payto_addr, Address)
-        if hasattr(spec, 'change_addr'):
-            assert isinstance(spec.change_addr, Address)
-        else:
-            spec.change_addr = None
+        orig_change_addr = getattr(spec, 'change_addr', None)
+        if orig_change_addr is not None:
+            assert isinstance(orig_change_addr, Address)
         assert isinstance(spec.feerate, int) and spec.feerate >= 0
         assert all(utxoname in spec.token_utxos for utxoname in spec.send_nfts)
         assert all(utxoname in spec.token_utxos and utxoname in spec.send_nfts and isinstance(commitment, bytes)
@@ -2956,166 +2958,304 @@ class Abstract_Wallet(PrintError, SPVDelegate):
                         # Finally, append to end of "token datas out" list..
                         tds_out.append(new_nft)
 
-        # Find fungibles to spend, prefer pure ft-only, but fall-back to nft
-        for tid, amt in spec.send_fungible_amounts.items():
-            def have(): return have_ft(tid)
-            def have_enough(): return amt <= 0 or have() >= amt
-            if have_enough():
-                continue
-            for allow_nft in range(2):  # loop twice, first time seeking-out fungibles-only
+        # Plugins may identify transactions whose sibling outputs should stay separate.
+        separate = run_hook('token_send_avoid_linking', self, spec.token_utxos.values()) or set()
+        orig_items = list(spec.token_utxos.items())
+
+        base_inputs = [copy.deepcopy(u) for u in inputs]
+        base_input_names = input_names.copy()
+        base_ft_in = ft_in.copy()
+        base_tds_out = tds_out.copy()
+        base_tds_change_out = tds_change_out.copy()
+
+        def batched_candidates(deprioritize_txids=()):
+            if not separate and not deprioritize_txids:
+                return orig_items
+            ordered = ([item for item in orig_items if item[1]['prevout_hash'] not in deprioritize_txids]
+                       + [item for item in orig_items if item[1]['prevout_hash'] in deprioritize_txids]
+                       if deprioritize_txids else orig_items)
+            if not separate:
+                return ordered
+            # Within each protected transaction and fungible category, prefer an exact single-coin
+            # match, then the smallest sufficient single coin, then largest coins descending so we
+            # avoid unnecessarily consolidating multiple siblings when one sibling suffices.
+            need_by_tid = {tid: amt - base_ft_in.get(tid, 0)
+                           for tid, amt in spec.send_fungible_amounts.items()
+                           if amt > base_ft_in.get(tid, 0)}
+            if need_by_tid:
+                groups_by_tx_tid = defaultdict(list)
+                for idx, (name, coin) in enumerate(ordered):
+                    txid = coin['prevout_hash']
+                    td = coin['token_data']
+                    if (txid in separate and name not in base_input_names
+                            and td.has_amount() and not td.has_nft() and td.id_hex in need_by_tid):
+                        groups_by_tx_tid[(txid, td.id_hex)].append(idx)
+                if any(len(idxs) > 1 for idxs in groups_by_tx_tid.values()):
+                    ordered = list(ordered)
+                    for (_txid, tid), idxs in groups_by_tx_tid.items():
+                        if len(idxs) > 1:
+                            need = need_by_tid[tid]
+                            items_sub = [ordered[i] for i in idxs]
+                            items_sub.sort(key=lambda item: (
+                                0 if item[1]['token_data'].amount == need
+                                else (1 if item[1]['token_data'].amount > need else 2),
+                                item[1]['token_data'].amount if item[1]['token_data'].amount >= need
+                                else -item[1]['token_data'].amount,
+                            ))
+                            for i, it in zip(idxs, items_sub):
+                                ordered[i] = it
+            # Take one candidate from each such transaction before taking a second.
+            counts = defaultdict(int)
+            batches = defaultdict(list)
+            for name, coin in ordered:
+                txid = coin['prevout_hash']
+                batches[counts[txid]].append((name, coin))
+                if txid in separate:
+                    counts[txid] += 1
+            return list(itertools.chain.from_iterable(batches.values()))
+        sign_schnorr = self.is_schnorr_enabled() if sign_schnorr is None else sign_schnorr
+
+        MAX_STANDARD_TX_SIZE = 100_000
+
+        def try_build(ordered_items, allow_linked_bch, allow_oversize=True):
+            nonlocal inputs, input_names, ft_in, tds_out, tds_change_out
+            inputs = [copy.deepcopy(u) for u in base_inputs]
+            input_names = base_input_names.copy()
+            ft_in = base_ft_in.copy()
+            tds_out = base_tds_out.copy()
+            tds_change_out = base_tds_change_out.copy()
+            change_addr = orig_change_addr
+
+            # Find fungibles to spend, prefer pure ft-only, but fall-back to nft
+            for tid, amt in spec.send_fungible_amounts.items():
+                def have(): return have_ft(tid)
+                def have_enough(): return amt <= 0 or have() >= amt
                 if have_enough():
-                    break
-                for utxo_name, utxo in spec.token_utxos.items():
+                    continue
+                for allow_nft in range(2):  # loop twice, first time seeking-out fungibles-only
                     if have_enough():
                         break
-                    if utxo_name in input_names:
-                        continue
-                    td = utxo['token_data']
-                    # is this token and has fungibles and prefer ft-only tokens first time thru
-                    if td.id_hex == tid and td.has_amount() and (allow_nft or not td.has_nft()):
-                        tup = tds_out.find_first_fungible_only(tid) or tds_out.find_first_any(tid)
-                        additional_amount = min(amt - have(), td.amount)
-                        change_amount = td.amount - additional_amount
-                        if tup is None:  # no existing token output for this tid, create a pure-ft output
-                            td_ft_only = clone_and_set_amt(td, amt=additional_amount, clear_nft=True)
-                            add_token_input(utxo_name, utxo, td_ft_only)
-                        else:
-                            add_token_input(utxo_name, utxo, None)  # consume input, no new outputs
-                            # have existing output for this token-id, update fungible amount
-                            idx, td_existing = tup
-                            td_updated = clone_and_set_amt(td_existing,
-                                                           amt=td_existing.amount + additional_amount)
-                            tds_out[idx] = td_updated
-                        # if input has nft (output doesn't), then preserve the NFT: tally this as a
-                        # "change" output
-                        if td.has_nft() or change_amount > 0:
-                            # If any NFT or FT is leftover, clone what remains and add to change
-                            add_token_change_out(clone_and_set_amt(td, amt=change_amount))
-            if not have_enough():
-                # Ideally the UI prevents this situation. But we raise in case the TokenSendSpec is wrong
-                raise NotEnoughFunds()
-
-        # Next, consolidate fungible amounts so that they all go to the same output
-        for which, l in enumerate((tds_out, tds_change_out)):
-            list_name = ('tds_out', 'tds_change_out')[which]
-            for tid in l.seen_tids:
-                tup = l.find_first_fungible_only(tid) or l.find_first_any(tid)
-                if tup:
-                    total = l.clear_all_amts(tid)
-                    idx, td = tup
-                    self.print_error(f"Consolidating {total} fungibles for tid={tid} to list={list_name} pos={idx}")
-                    l[idx] = clone_and_set_amt(td, amt=total)  # update 1 output to have the consolidated amt
-            # Finally, delete any fungible-only amount=0 outputs
-            ctr = 0
-            for i, td in enumerate(l):
-                if not td.has_nft() and not td.amount:
-                    self.print_error(f"Consolidation: WARNING - Deleting fungible-only token output with amount=0"
-                                     f" tid={td.id_hex} list={list_name} pos={i}")
-                    del l[i - ctr]
-                    ctr += 1
-            for td in l:
-                assert td.is_valid_bitfield(), list_name
-
-            # make_unsigned_transaction has a similar process for selecting the change address
-            if not spec.change_addr:
-                # change reservation subsystem
-                # Might be a good idea to add support for multiple change addresses
-                if self.use_change:
-                    change_addrs = self.get_default_change_addresses(1)
-                else:
-                    change_addrs = []
-
-                if change_addrs:
-                    spec.change_addr = change_addrs[0]
-                else:
-                    # For some reason we couldn't get any autogenerated change
-                    # address (non-deterministic wallet?). So, try to find an
-                    # input address that belongs to us.
-                    for inp in inputs:
-                        backup_addr = inp['address']
-                        if self.is_mine(backup_addr):
-                            spec.change_addr = backup_addr
+                    for utxo_name, utxo in ordered_items:
+                        if have_enough():
                             break
+                        if utxo_name in input_names:
+                            continue
+                        td = utxo['token_data']
+                        # is this token and has fungibles and prefer ft-only tokens first time thru
+                        if td.id_hex == tid and td.has_amount() and (allow_nft or not td.has_nft()):
+                            tup = tds_out.find_first_fungible_only(tid) or tds_out.find_first_any(tid)
+                            additional_amount = min(amt - have(), td.amount)
+                            change_amount = td.amount - additional_amount
+                            if tup is None:  # no existing token output for this tid, create a pure-ft output
+                                td_ft_only = clone_and_set_amt(td, amt=additional_amount, clear_nft=True)
+                                add_token_input(utxo_name, utxo, td_ft_only)
+                            else:
+                                add_token_input(utxo_name, utxo, None)  # consume input, no new outputs
+                                # have existing output for this token-id, update fungible amount
+                                idx, td_existing = tup
+                                td_updated = clone_and_set_amt(td_existing,
+                                                               amt=td_existing.amount + additional_amount)
+                                tds_out[idx] = td_updated
+                            # if input has nft (output doesn't), then preserve the NFT: tally this as a
+                            # "change" output
+                            if td.has_nft() or change_amount > 0:
+                                # If any NFT or FT is leftover, clone what remains and add to change
+                                add_token_change_out(clone_and_set_amt(td, amt=change_amount))
+                if not have_enough():
+                    # Ideally the UI prevents this situation. But we raise in case the TokenSendSpec is wrong
+                    raise NotEnoughFunds()
+
+            # Next, consolidate fungible amounts so that they all go to the same output
+            for which, l in enumerate((tds_out, tds_change_out)):
+                list_name = ('tds_out', 'tds_change_out')[which]
+                for tid in l.seen_tids:
+                    tup = l.find_first_fungible_only(tid) or l.find_first_any(tid)
+                    if tup:
+                        total = l.clear_all_amts(tid)
+                        idx, td = tup
+                        self.print_error(f"Consolidating {total} fungibles for tid={tid} to list={list_name} pos={idx}")
+                        l[idx] = clone_and_set_amt(td, amt=total)  # update 1 output to have the consolidated amt
+                # Finally, delete any fungible-only amount=0 outputs
+                ctr = 0
+                for i, td in enumerate(l):
+                    if not td.has_nft() and not td.amount:
+                        self.print_error(f"Consolidation: WARNING - Deleting fungible-only token output with amount=0"
+                                         f" tid={td.id_hex} list={list_name} pos={i}")
+                        del l[i - ctr]
+                        ctr += 1
+                for td in l:
+                    assert td.is_valid_bitfield(), list_name
+
+                # make_unsigned_transaction has a similar process for selecting the change address
+                if not change_addr:
+                    # change reservation subsystem
+                    # Might be a good idea to add support for multiple change addresses
+                    if self.use_change:
+                        change_addrs = self.get_default_change_addresses(1)
                     else:
-                        # ok, none of the inputs are "mine" (why?!) -- fall back
-                        # to picking first max_change change_addresses that have
-                        # no history
-                        for addr in self.get_preferred_change_addresses()[-self.gap_limit_for_change:]:
-                            if self.get_num_tx(addr) == 0:
-                                spec.change_addr = addr
+                        change_addrs = []
+
+                    if change_addrs:
+                        change_addr = change_addrs[0]
+                    else:
+                        # For some reason we couldn't get any autogenerated change
+                        # address (non-deterministic wallet?). So, try to find an
+                        # input address that belongs to us.
+                        for inp in inputs:
+                            backup_addr = inp['address']
+                            if self.is_mine(backup_addr):
+                                change_addr = backup_addr
                                 break
-                        if not spec.change_addr:
-                            # No unused wallet addresses or no change addresses.
-                            # Fall back to picking ANY wallet address
-                            try:
-                                # Pick a random address
-                                spec.change_addr = random.choice(self.get_preferred_addresses())
-                            except IndexError:
-                                pass  # Address-free wallet?!
-                        # This should never happen
-                        if not spec.change_addr:
-                            raise RuntimeError("Can't find a change address!")
+                        else:
+                            # ok, none of the inputs are "mine" (why?!) -- fall back
+                            # to picking first max_change change_addresses that have
+                            # no history
+                            for addr in self.get_preferred_change_addresses()[-self.gap_limit_for_change:]:
+                                if self.get_num_tx(addr) == 0:
+                                    change_addr = addr
+                                    break
+                            if not change_addr:
+                                # No unused wallet addresses or no change addresses.
+                                # Fall back to picking ANY wallet address
+                                try:
+                                    # Pick a random address
+                                    change_addr = random.choice(self.get_preferred_addresses())
+                                except IndexError:
+                                    pass  # Address-free wallet?!
+                            # This should never happen
+                            if not change_addr:
+                                raise RuntimeError("Can't find a change address!")
 
-        # Setup outputs
-        outputs: List[Tuple[int, Address, Union[int, str]]] = []
-        addr_script = spec.payto_addr.to_script()
-        for td in tds_out:
-            outputs.append((TYPE_ADDRESS, spec.payto_addr, calc_dust(addr_script, td)))
-        tds_satoshis = []
-        if spec.send_satoshis > 0:
-            outputs += [(TYPE_ADDRESS, spec.payto_addr, spec.send_satoshis)]
-            tds_satoshis += [None]  # Non-token output for pure BCH
-        change_addr_script = spec.change_addr.to_script()
-        for td in tds_change_out:
-            outputs.append((TYPE_ADDRESS, spec.change_addr, calc_dust(change_addr_script, td)))
+            # Setup outputs
+            outputs: List[Tuple[int, Address, Union[int, str]]] = []
+            addr_script = spec.payto_addr.to_script()
+            for td in tds_out:
+                outputs.append((TYPE_ADDRESS, spec.payto_addr, calc_dust(addr_script, td)))
+            tds_satoshis = []
+            if spec.send_satoshis > 0:
+                outputs += [(TYPE_ADDRESS, spec.payto_addr, spec.send_satoshis)]
+                tds_satoshis += [None]  # Non-token output for pure BCH
+            change_addr_script = change_addr.to_script()
+            for td in tds_change_out:
+                outputs.append((TYPE_ADDRESS, change_addr, calc_dust(change_addr_script, td)))
 
-        if spec.opreturn_msg:
-            assert isinstance(spec.opreturn_msg, (bytes, bytearray))
-            outputs.append((TYPE_SCRIPT, ScriptOutput.protocol_factory(spec.opreturn_msg), 0))
+            token_datas = tds_out + tds_satoshis + tds_change_out
+            if spec.opreturn_msg:
+                assert isinstance(spec.opreturn_msg, (bytes, bytearray))
+                outputs.append((TYPE_SCRIPT, ScriptOutput.protocol_factory(spec.opreturn_msg), 0))
+                token_datas.append(None)
 
-        token_datas = tds_out + tds_satoshis + tds_change_out
+            # Add change output
+            i_change = len(outputs)
+            outputs.append((TYPE_ADDRESS, change_addr, '!'))
+            token_datas.append(None)
+            assert len(outputs) == len(token_datas)
 
-        # Add change output
-        i_change = len(outputs)
-        outputs.append((TYPE_ADDRESS, spec.change_addr, '!'))
-        token_datas.append(None)
-        assert len(outputs) == len(token_datas) if not spec.opreturn_msg else len(token_datas) + 1
+            addrs_seen: Set[Address] = {change_addr, spec.payto_addr}
+            # This is needed so that Transaction.from_io below works
+            for inp in inputs:
+                self.add_input_info(inp)
+                addrs_seen.add(inp['address'])
 
-        sign_schnorr = self.is_schnorr_enabled() if sign_schnorr is None else sign_schnorr
-        addrs_seen: Set[Address] = {spec.change_addr, spec.payto_addr}
-        # This is needed so that Transaction.from_io below works
-        for inp in inputs:
-            self.add_input_info(inp)
-            addrs_seen.add(inp['address'])
-
-        def value_out(): return sum(o[2] for o in outputs if isinstance(o[2], int))
-        def value_in(): return sum(ux['value'] for ux in inputs)
-        def get_fee(tx_size): return int(math.ceil((tx_size / 1000) * max(spec.feerate, config.fee_rates[0])))
-
-        def est_tx_size():
-            outs = outputs.copy()
-            # mogrify since Transaction.from_io doesn't know about '!' notation
-            outs[i_change] = (outs[i_change][0], outs[i_change][1], 0)
-            tx = Transaction.from_io(inputs, outs, sign_schnorr=sign_schnorr, token_datas=token_datas)
-            return tx.estimated_size()
-
-        # Next, try and satisfy the BCH requirement
-        while value_in() < value_out() + get_fee(est_tx_size()):
-            def sorter(tup):
-                name, utxo = tup
-                addr = utxo['address']
-                return int(addr not in addrs_seen), -utxo['value'], utxo['height'], name
-            sorted_utxo_tups = sorted(spec.non_token_utxos.items(), key=sorter)
-            for utxo_name, utxo in sorted_utxo_tups:
-                if utxo_name in input_names:
-                    continue
-                inputs.append(copy.deepcopy(utxo))
-                addrs_seen.add(inputs[-1]['address'])
-                input_names.add(utxo_name)
-                self.add_input_info(inputs[-1])
-                break
+            eff_rate = max(spec.feerate, config.fee_rates[0])
+            if isinstance(eff_rate, int):
+                def get_fee(tx_size): return (tx_size * eff_rate + 999) // 1000
             else:
-                raise NotEnoughFunds()
+                def get_fee(tx_size): return int(math.ceil((tx_size * eff_rate) / 1000))
+
+            def est_tx_size(cur_inputs):
+                outs = outputs.copy()
+                # mogrify since Transaction.from_io doesn't know about '!' notation
+                outs[i_change] = (outs[i_change][0], outs[i_change][1], 0)
+                tx = Transaction.from_io(cur_inputs, outs, sign_schnorr=sign_schnorr, token_datas=token_datas)
+                return tx.estimated_size()
+
+            avoid = separate.intersection(inp['prevout_hash'] for inp in inputs)
+            cur_out = sum(o[2] for o in outputs if isinstance(o[2], int))
+            excluded = set() if allow_linked_bch else avoid
+
+            def fund_with_bch(excl):
+                cur_inputs = [copy.deepcopy(u) for u in inputs]
+                seen = addrs_seen.copy()
+                remaining = {name: u for name, u in spec.non_token_utxos.items()
+                             if name not in input_names and u['prevout_hash'] not in excl}
+
+                def priority(name):
+                    u = remaining[name]
+                    return u['address'] not in seen, -u['value'], u['height'], name
+
+                while sum(ux['value'] for ux in cur_inputs) < cur_out + get_fee(est_tx_size(cur_inputs)):
+                    if not remaining:
+                        return None
+                    coin = copy.deepcopy(remaining.pop(min(remaining, key=priority)))
+                    self.add_input_info(coin)
+                    seen.add(coin['address'])
+                    cur_inputs.append(coin)
+                if not allow_oversize and est_tx_size(cur_inputs) > MAX_STANDARD_TX_SIZE:
+                    return None
+                return cur_inputs
+
+            funded = fund_with_bch(excluded)
+            if funded is None:
+                return None, avoid
+            return (funded, outputs, token_datas, i_change, change_addr, change_addr_script, get_fee), avoid
+
+        if not separate:
+            built, _ = try_build(orig_items, allow_linked_bch=True, allow_oversize=True)
+        else:
+            pref_items = batched_candidates()
+            built, avoid = try_build(pref_items, allow_linked_bch=False, allow_oversize=False)
+            if built is None and avoid:
+                # Before relaxing BCH sibling separation, deprioritize fusion transactions whose
+                # BCH outputs conflict with selected token inputs (bounded retry budget).
+                bch_value_by_txid = defaultdict(int)
+                for u in spec.non_token_utxos.values():
+                    bch_value_by_txid[u['prevout_hash']] += u['value']
+                bch_txids = set(bch_value_by_txid)
+                tried_orders = {tuple(name for name, _ in pref_items)}
+                deprioritized = set()
+                budget_tries = min(max(len(separate), 1) * 2, 16)
+                while budget_tries > 0 and built is None and avoid:
+                    conflict = (avoid & bch_txids) - deprioritized
+                    if not conflict:
+                        break
+                    candidates_to_try = []
+                    if len(conflict) > 1:
+                        for c_txid in sorted(conflict, key=lambda t: (-bch_value_by_txid[t], t)):
+                            candidates_to_try.append(deprioritized | {c_txid})
+                    candidates_to_try.append(deprioritized | conflict)
+                    progressed = False
+                    last_avoid = set()
+                    for dep_set in candidates_to_try:
+                        if budget_tries <= 0:
+                            break
+                        alt_items = batched_candidates(deprioritize_txids=dep_set)
+                        order_key = tuple(name for name, _ in alt_items)
+                        if order_key in tried_orders:
+                            continue
+                        tried_orders.add(order_key)
+                        budget_tries -= 1
+                        progressed = True
+                        built, next_avoid = try_build(alt_items, allow_linked_bch=False, allow_oversize=False)
+                        if built is not None:
+                            break
+                        last_avoid = next_avoid
+                    if built is not None or not progressed:
+                        break
+                    deprioritized |= conflict
+                    avoid = last_avoid
+            if built is None and orig_items != pref_items:
+                built, _ = try_build(orig_items, allow_linked_bch=False, allow_oversize=False)
+            if built is None:
+                built, _ = try_build(pref_items, allow_linked_bch=True, allow_oversize=False)
+            if built is None and orig_items != pref_items:
+                # Sibling-avoidance reordering must never break an affordable original-order send.
+                built, _ = try_build(orig_items, allow_linked_bch=True, allow_oversize=False)
+            if built is None:
+                built, _ = try_build(orig_items, allow_linked_bch=True, allow_oversize=True)
+        if built is None:
+            raise NotEnoughFunds()
+        inputs, outputs, token_datas, i_change, spec.change_addr, change_addr_script, get_fee = built
 
         tx: Transaction
         tx = self.make_unsigned_transaction(inputs, outputs, config, token_datas=token_datas, fixed_fee=get_fee,

@@ -100,9 +100,15 @@ def check_playercommit(msg, min_excess_fee, max_excess_fee, num_components):
     check(all(len(r) == 32 for r in msg.blind_sig_requests), "bad blind sig request")
 
     commit_messages = []
+    seen_blobs = set()
+    seen_hashes = set()
     for cblob in msg.initial_commitments:
+        check(cblob not in seen_blobs, "duplicate initial commitment")
+        seen_blobs.add(cblob)
         cmsg = proto_strict_parse(pb.InitialCommitment(), cblob)
         check(len(cmsg.salted_component_hash) == 32, "bad salted hash")
+        check(cmsg.salted_component_hash not in seen_hashes, "duplicate component commitment")
+        seen_hashes.add(cmsg.salted_component_hash)
         P = cmsg.amount_commitment
         check(len(P) == 65 and P[0] == 4, "bad commitment point")
         check(len(cmsg.communication_key) == 33 and cmsg.communication_key[0] in (2,3), "bad communication key")
@@ -150,6 +156,33 @@ def check_covert_component(msg, round_pubkey, component_feerate):
 
     return sort_key, component_contrib(cmsg, component_feerate)
 
+def proof_component(msg, all_components, bad_components):
+    try:
+        componentblob = all_components[msg.component_idx]
+    except IndexError:
+        raise ValidationError("component index out of range")
+
+    check(msg.component_idx not in bad_components, "component in bad list")
+    return componentblob
+
+
+def check_proof_commitment(msg, commitment, componentblob, comp, contrib):
+    check(len(msg.salt) == 32, "salt wrong length")
+    check(sha256(msg.salt) == comp.salt_commitment, "salt commitment mismatch")
+    check(sha256(msg.salt + componentblob) == commitment.salted_component_hash, "salted component hash mismatch")
+
+    check(len(msg.pedersen_nonce) == 32, "pedersen nonce wrong length")
+    nonce = int.from_bytes(msg.pedersen_nonce, 'big')
+    check(0 < nonce < pedersen.order, "pedersen nonce out of range")
+
+    P_committed = commitment.amount_commitment
+    try:
+        claimed_commit = Protocol.PEDERSEN.commit(contrib, nonce)
+    except (pedersen.NonceRangeError, pedersen.ResultAtInfinity, pedersen.InsecureHPoint):
+        raise ValidationError("pedersen commitment error")
+    check(P_committed == claimed_commit.P_uncompressed, "pedersen commitment mismatch")
+
+
 def validate_proof_internal(proofblob, commitment, all_components, bad_components, component_feerate):
     """ Validate a proof as far as we can without checking blockchain.
 
@@ -157,39 +190,28 @@ def validate_proof_internal(proofblob, commitment, all_components, bad_component
     input. """
     msg = proto_strict_parse(pb.Proof(), proofblob)
 
-    try:
-        componentblob = all_components[msg.component_idx]
-    except IndexError:
-        raise ValidationError("component index out of range")
-
-    check(msg.component_idx not in bad_components, "component in bad list")
-
+    componentblob = proof_component(msg, all_components, bad_components)
     # these deserializations should always succeed since we've already done them before.
     comp = pb.Component()
     comp.ParseFromString(componentblob)
     assert comp.IsInitialized()
 
-    check(len(msg.salt) == 32, "salt wrong length")
-    check(sha256(msg.salt) == comp.salt_commitment, "salt commitment mismatch")
-    check(sha256(msg.salt + componentblob) == commitment.salted_component_hash, "salted component hash mismatch")
-
-    contrib = component_contrib(comp, component_feerate)
-
-    P_committed = commitment.amount_commitment
-    claimed_commit = Protocol.PEDERSEN.commit(contrib, int.from_bytes(msg.pedersen_nonce,'big'))
-    check(P_committed == claimed_commit.P_uncompressed, "pedersen commitment mismatch")
-
+    check_proof_commitment(msg, commitment, componentblob, comp, component_contrib(comp, component_feerate))
     if comp.WhichOneof('component') == 'input':
         return comp.input
     else:
         return None
 
 
-def validate_blame(blame, encproof, src_commit_blob, dest_commit_blob, all_components, bad_components, component_feerate):
+def validate_blame(blame, encproof, src_commit_blob, dest_commit_blob, all_components, bad_components, component_feerate,
+                   validate_proof = None):
     """ Validate a BlameProof. Can:
     - return string indicating why the accused (src) is guilty
     - raise ValidationError, if the accuser (dest) was blatantly wrong.
     - return input component for further investigation, if everything internal checked out.
+
+    `validate_proof`, if given, replaces validate_proof_internal when verifying
+    the decrypted proof.
     """
     dest_commit = pb.InitialCommitment()
     dest_commit.ParseFromString(dest_commit_blob)
@@ -202,6 +224,7 @@ def validate_blame(blame, encproof, src_commit_blob, dest_commit_blob, all_compo
     if decrypter == 'privkey':
         privkey = blame.privkey
         check(len(privkey) == 32, 'bad blame privkey')
+        check(0 < int.from_bytes(privkey, 'big') < pedersen.order, 'bad blame privkey')
         pubU, pubC = pubkeys_from_privkey(privkey)
         check(dest_commit.communication_key == pubC, 'bad blame privkey')
         try:
@@ -220,7 +243,7 @@ def validate_blame(blame, encproof, src_commit_blob, dest_commit_blob, all_compo
         raise ValidationError('bad blame session key')
 
     try:
-        inpcomp = validate_proof_internal(proofblob, src_commit, all_components, bad_components, component_feerate)
+        inpcomp = (validate_proof or validate_proof_internal)(proofblob, src_commit, all_components, bad_components, component_feerate)
     except ValidationError as e:
         # good! the blame told us something was wrong, and it was right
         return e.args[0]
@@ -237,7 +260,7 @@ def validate_blame(blame, encproof, src_commit_blob, dest_commit_blob, all_compo
     return inpcomp
 
 
-def check_input_electrumx(network, inpcomp):
+def check_input_electrumx(network, inpcomp, timeout=5):
     """ Check an InputComponent against electrumx service. This can be a bit slow
     since it gets all utxos on that address.
 
@@ -249,7 +272,7 @@ def check_input_electrumx(network, inpcomp):
     prevhash = inpcomp.prev_txid[::-1].hex()
     prevn = inpcomp.prev_index
     sh = address.to_scripthash_hex()
-    u = network.synchronous_get(('blockchain.scripthash.listunspent', [sh]), timeout=5)
+    u = network.synchronous_get(('blockchain.scripthash.listunspent', [sh]), timeout=timeout)
     for item in u:
         if prevhash == item['tx_hash'] and prevn == item['tx_pos']:
             break

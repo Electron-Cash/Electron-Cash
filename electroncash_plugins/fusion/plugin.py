@@ -41,6 +41,7 @@ from electroncash.i18n import _, ngettext, pgettext
 from electroncash.util import profiler, PrintError, InvalidPassword
 from electroncash import Network, networks, Transaction
 
+from . import token_wallet
 from .conf import Conf, Global
 from .fusion import Fusion, can_fuse_from, can_fuse_to, is_tor_port, MIN_TX_COMPONENTS
 from .server import FusionServer
@@ -118,6 +119,7 @@ def select_coins(wallet):
     sum_value = 0
     mempool_height = wallet.get_local_height() + 1
     fuse_cb = Conf(wallet).autofuse_coinbase
+    identities = token_wallet.identity_outpoints(wallet)
     for addr in wallet.get_addresses():
         acoins = list(wallet.get_addr_utxo(addr).values())
         if not acoins:
@@ -127,14 +129,15 @@ def select_coins(wallet):
             good = False
         for i,c in enumerate(acoins):
             sum_value += c['value']  # tally up values regardless of eligibility
-            # If too many coins, any SLP tokens, any frozen coins, or any
-            # immature coinbase on the address -> flag all address coins as
-            # ineligible if not already flagged as such.
+            # If too many coins, any SLP tokens, any frozen coins, any token
+            # identity output, or any immature coinbase on the address -> flag
+            # all address coins as ineligible if not already flagged as such.
             good = good and (
                 i < 3  # must not have too many coins on the same address*
                 and not c['token_data']  # must not have a CashToken on it
                 and not c['slp_token']  # must not be SLP
                 and not c['is_frozen_coin']  # must not be frozen
+                and (c['prevout_hash'], c['prevout_n']) not in identities  # must not be a token identity output
                 # if coinbase -> must be mature coinbase
                 and (not c['coinbase'] or (fuse_cb and not wallet.is_coinbase_height_immature(c['height'],
                                                                                               mempool_height)))
@@ -310,6 +313,9 @@ class FusionPlugin(BasePlugin):
 
         self.remote_donation_address: str = ''  # optionally announced by the remote server in 'serverhello' message
 
+        # CashTokenFusion coordinator (token_wallet.py).
+        self.token_fusing = token_wallet.TokenFusing(self)
+
         if tuple(self.config.get('cashfusion_server', ())) == ('cashfusion.electroncash.dk', 8787, False):
             # User's config has the old default non-SSL server. If we see this,
             # just wipe the config key so that the new default is used.
@@ -322,6 +328,7 @@ class FusionPlugin(BasePlugin):
     def on_close(self,):
         super().on_close()
         self.stop_fusion_server()
+        self.token_fusing.stop_server()
         if self.registered_network_callback:
             self.registered_network_callback = False
             network = Network.get_instance()
@@ -414,11 +421,11 @@ class FusionPlugin(BasePlugin):
         return self.tor_port_good
 
     def on_server_changed(self):
-        """ When the server is changed, we stop all extant fusions that are not
-        already 'running' in order to allow for the new change to take effect
-        immediately. """
+        """Restart waiting BCH sessions when their endpoint changes."""
         self.remote_donation_address = ''
-        self.stop_all_fusions('Server changed', not_if_running=True)
+        for fusion in self.get_all_fusions():
+            if not isinstance(fusion, token_wallet.TokenFusion):
+                fusion.stop('Server changed', not_if_running=True)
 
     def get_all_fusions(self, ):
         """ Return all still-live fusion objects that have been created using .start_fusion(),
@@ -440,15 +447,18 @@ class FusionPlugin(BasePlugin):
                 fusion_weakset = wallet._fusions_auto
             except AttributeError:
                 return []
-            running = []
+            to_stop = []
             for f in list(fusion_weakset):
                 if not f.is_alive():
                     fusion_weakset.discard(f)
                     continue
-                f.stop(reason, not_if_running = not_if_running)
-                if f.status[0] == 'running':
-                    running.append(f)
-            return running
+                to_stop.append(f)
+        running = []
+        for f in to_stop:
+            f.stop(reason, not_if_running = not_if_running)
+            if f.status[0] == 'running':
+                running.append(f)
+        return running
 
     def disable_autofusing(self, wallet):
         with self.lock:
@@ -492,6 +502,7 @@ class FusionPlugin(BasePlugin):
             wallet._cashfusion_address_cache_negative = dict()
             # all accesses to the above must be protected by wallet.lock
 
+        self.token_fusing.add_wallet(wallet, password)
         if Conf(wallet).autofuse:
             try:
                 self.enable_autofusing(wallet, password)
@@ -505,6 +516,7 @@ class FusionPlugin(BasePlugin):
         ''' Detach the provided wallet; returns list of active fusion threads. '''
         with self.lock:
             self.autofusing_wallets.pop(wallet, None)
+        self.token_fusing.remove_wallet(wallet)
         fusions = ()
         try:
             with wallet.lock:
@@ -565,6 +577,13 @@ class FusionPlugin(BasePlugin):
 
         if not self.active:
             return
+
+        # Fusing tokens has a pass of its own. Whatever happens in it, this one goes on.
+        try:
+            self.token_fusing.run(token_wallet.TOKEN_INACTIVE_TIMEOUT,
+                                  (AUTOFUSE_RECENT_TOR_LIMIT_LOWER, AUTOFUSE_RECENT_TOR_LIMIT_UPPER))
+        except Exception as e:
+            self.print_error(f"token pass failed: {e!r}")
 
         dont_start_fusions = False
 
@@ -640,6 +659,9 @@ class FusionPlugin(BasePlugin):
                         continue
 
                 if not dont_start_fusions and num_auto < min(target_num_auto, MAX_AUTOFUSIONS_PER_WALLET):
+                    # Token rounds reserve companion BCH only after receiving the server's tiers.
+                    if any(f.status[0] in ('setup', 'connecting') for f in self.token_fusing.live_fusions(wallet)):
+                        continue
                     # we don't have enough auto-fusions running, so start one
                     fraction = get_target_params_2(wallet_conf, sum_value)
                     chosen_buckets = select_random_coins(wallet, fraction, eligible)
@@ -689,6 +711,12 @@ class FusionPlugin(BasePlugin):
         if not b: self.print_error("notify_server_status:", b, str(tup))
 
     @hook
+    def token_send_avoid_linking(self, wallet, coins):
+        with wallet.lock:
+            if self.active and hasattr(wallet, '_token_fusions'):
+                return self.token_fusing.fusion_txids_for(wallet, coins)
+
+    @hook
     def donation_address(self, window) -> Optional[Tuple[str,Address]]:
         ''' Plugin API: Returns a tuple of (description, Address) or None. This
         is the donation address that we as a client got from the remote server
@@ -699,6 +727,26 @@ class FusionPlugin(BasePlugin):
     @staticmethod
     def wallet_can_fuse(wallet) -> bool:
         return can_fuse_from(wallet) and can_fuse_to(wallet)
+
+    @staticmethod
+    def _sync_fusion_caches(wallet):
+        """O(1) invalidation of fusion caches whenever wallet ownership or tx history removal advances."""
+        ver = (token_wallet.wallet_address_version(wallet), getattr(wallet, '_tx_history_generation', 0))
+        prev = getattr(wallet, '_cashfusion_cache_ver', None)
+        if prev == ver:
+            return
+        if prev is not None:
+            wallet._cashfusion_is_fuz_txid_cache.clear()
+            wallet._cashfusion_address_cache.clear()
+            tok_cache = getattr(wallet, '_cashfusion_token_tx_cache', None)
+            if isinstance(tok_cache, dict):
+                for txid, entry in list(tok_cache.items()):
+                    if entry is not None:
+                        tok_cache.pop(txid, None)
+        try:
+            wallet._cashfusion_cache_ver = ver
+        except AttributeError:
+            pass
 
     @staticmethod
     def is_fuz_coin(wallet, coin, *, require_depth=0) -> Optional[bool]:
@@ -712,17 +760,46 @@ class FusionPlugin(BasePlugin):
 
         require_depth = min(max(0, require_depth), 900)  # paranoia: clamp to [0, 900]
 
+        FusionPlugin._sync_fusion_caches(wallet)
         cache = wallet._cashfusion_is_fuz_txid_cache
         assert isinstance(cache, dict)
         txid = coin['prevout_hash']
+        txo = getattr(wallet, 'txo', None)
+        if txid not in wallet.transactions or (txo is not None and txid not in txo):
+            # Evict stale entries together so a vanished/reorged tx (including one retained raw in
+            # wallet.transactions after remove_transaction popped wallet.txo) never classifies as fused.
+            cache.pop(txid, None)
+            tok_cache = getattr(wallet, '_cashfusion_token_tx_cache', None)
+            if isinstance(tok_cache, dict):
+                tok_cache.pop(txid, None)
+            return None
         # check cache, if cache hit, return answer and avoid the lookup below
         cached_val = cache.get(txid, None)
-        if cached_val is not None:
-            # cache stores either False, or a depth for which the predicate is true
+        if cached_val is False:
+            tok_cache = getattr(wallet, '_cashfusion_token_tx_cache', None)
+            if isinstance(tok_cache, dict):
+                tok_entry = tok_cache.get(txid)
+                if tok_entry is not None and tok_entry[0] == 'foreign':
+                    # Re-check ownership in case a mock/custom wallet updated its addresses.
+                    if token_wallet._token_fusion_tx_info(wallet, txid) is not None:
+                        cache.pop(txid, None)
+                        cached_val = None
             if cached_val is False:
                 return False
-            elif cached_val >= require_depth:
-                return True
+
+        coin_td = coin.get('token_data')
+        if coin_td is not None and coin_td.has_nft():
+            # CashTokenFusion fuses pure fungible tokens only; NFTs can never acquire fused provenance.
+            return False
+
+        if token_wallet.is_remainder(wallet, coin):
+            # Sub-quantum remainders are unfused outputs of a CashTokenFusion round.
+            # Check before returning a positive txid-cache hit because fused and remainder
+            # sibling outputs share the same txid.
+            return False
+
+        if cached_val is not None and cached_val >= require_depth:
+            return True
 
         my_addresses_seen = set()
 
@@ -731,21 +808,26 @@ class FusionPlugin(BasePlugin):
             if tx is None:
                 # Not found in wallet.transactions so its fuz status is as yet "unknown". Indicate this.
                 return None
+            if isinstance(tx, Transaction) and tx.is_memory_compact():
+                tx = Transaction(tx.raw)
             inputs = tx.inputs()
             outputs = tx.outputs()
             token_datas = tx.token_datas()
-            if any(td is not None for td in token_datas):
-                # A CashToken-containing txn can never be CashFusion
+            has_tokens = any(td is not None for td in token_datas)
+            is_token_fusion = has_tokens and token_wallet.token_fusion_quantum(tx, wallet=wallet) is not None
+            if has_tokens and not is_token_fusion:
+                # A CashToken-containing txn can only be a CashTokenFusion round
                 return False
-            # We expect: OP_RETURN (4) FUZ\x00
-            fuz_prefix = bytes((OpCodes.OP_RETURN, len(Protocol.FUSE_ID))) + Protocol.FUSE_ID
             # Step 1 - does it have the proper OP_RETURN lokad prefix?
-            for typ, dest, amt in outputs:
-                if amt == 0 and typ == TYPE_SCRIPT and dest.script.startswith(fuz_prefix):
-                    break  # lokad found, proceed to Step 2 below
-            else:
-                # Nope, lokad prefix not found
-                return False
+            if not is_token_fusion:
+                # We expect: OP_RETURN (4) FUZ\x00
+                fuz_prefix = bytes((OpCodes.OP_RETURN, len(Protocol.FUSE_ID))) + Protocol.FUSE_ID
+                for typ, dest, amt in outputs:
+                    if amt == 0 and typ == TYPE_SCRIPT and dest.script.startswith(fuz_prefix):
+                        break  # lokad found, proceed to Step 2 below
+                else:
+                    # Nope, lokad prefix not found
+                    return False
             # Step 2 - are at least 1 of the inputs from me? (DoS prevention measure)
             for inp in inputs:
                 inp_addr = inp.get('address', None)
@@ -783,17 +865,6 @@ class FusionPlugin(BasePlugin):
                 # this should never happen
                 wallet.print_error(f"CashFusion: WARNING txid \"{txid}\" has inconsistent state in "
                                    f"the _cashfusion_is_fuz_txid_cache")
-            if answer:
-                # remember this address as being a "fuzed" address and cache the positive reply
-                cache2 = wallet._cashfusion_address_cache
-                assert isinstance(cache2, dict)
-                addr = coin.get('address', None)
-                if addr:
-                    my_addresses_seen.add(addr)
-                for addr in my_addresses_seen:
-                    depth = cache2.get(addr, None)
-                    if depth is None or depth < require_depth:
-                        cache2[addr] = require_depth
         return answer
 
     @classmethod
@@ -807,15 +878,39 @@ class FusionPlugin(BasePlugin):
         Precondition: wallet must be a fusion wallet. """
 
         require_depth = min(max(require_depth, 0), MAX_LIMIT_FUSE_DEPTH - 1)
-        cached_ct = wallet._cashfusion_is_fuz_txid_cache.get(coin['prevout_hash'])
-        if isinstance(cached_ct, int) and cached_ct >= require_depth:
+        cls._sync_fusion_caches(wallet)
+        txid = coin['prevout_hash']
+        txo = getattr(wallet, 'txo', None)
+        if txid not in wallet.transactions or (txo is not None and txid not in txo):
+            wallet._cashfusion_is_fuz_txid_cache.pop(txid, None)
+            tok_cache = getattr(wallet, '_cashfusion_token_tx_cache', None)
+            if isinstance(tok_cache, dict):
+                tok_cache.pop(txid, None)
+            return 0
+        cached_ct = wallet._cashfusion_is_fuz_txid_cache.get(txid)
+        if cached_ct is False:
+            tok_cache = getattr(wallet, '_cashfusion_token_tx_cache', None)
+            if isinstance(tok_cache, dict):
+                tok_entry = tok_cache.get(txid)
+                if tok_entry is not None and tok_entry[0] == 'foreign':
+                    if token_wallet._token_fusion_tx_info(wallet, txid) is not None:
+                        wallet._cashfusion_is_fuz_txid_cache.pop(txid, None)
+                        cached_ct = None
+            if cached_ct is False:
+                return 0
+        coin_td = coin.get('token_data')
+        if coin_td is not None and coin_td.has_nft():
+            # CashTokenFusion fuses pure fungible tokens only; NFTs can never acquire fused provenance.
+            return 0
+
+        if token_wallet.is_remainder(wallet, coin):
+            return 0  # (see is_fuz_coin)
+        if type(cached_ct) is int and cached_ct >= require_depth:
             return cached_ct + 1
-        ret = 0
-        for i in range(cached_ct or 0, require_depth + 1, 1):
-            ret = i
+        for i in range(cached_ct + 1 if type(cached_ct) is int else 0, require_depth + 1):
             if not cls.is_fuz_coin(wallet, coin, require_depth=i):
-                break
-        return ret
+                return i
+        return require_depth + 1
 
     @classmethod
     def is_fuz_address(cls, wallet, address, *, require_depth=0):
@@ -831,6 +926,7 @@ class FusionPlugin(BasePlugin):
         assert isinstance(address, Address)
         require_depth = max(require_depth, 0)
 
+        cls._sync_fusion_caches(wallet)
         cache = wallet._cashfusion_address_cache
         assert isinstance(cache, dict)
         cached_val = cache.get(address, None)
@@ -855,6 +951,8 @@ class FusionPlugin(BasePlugin):
 
         utxos = wallet.get_addr_utxo(address)
         for coin in utxos.values():
+            if coin.get('token_data') is not None:
+                continue
             if cls.is_fuz_coin(wallet, coin, require_depth=require_depth):
                 if cached_val is None or cached_val < require_depth:
                     cache[address] = require_depth
@@ -923,6 +1021,32 @@ class FusionPlugin(BasePlugin):
     def fusion_server_stop(self, daemon, config):
         self.stop_fusion_server()
         return 'ok'
+
+    @daemon_command
+    def fusion_token_server_start(self, daemon, config):
+        # Usage:
+        #   ./electron-cash daemon fusion_token_server_start <bindhost>(,<announcehost>) <port> <tokens.json> [upnp] [enforceiplimits] [cert=<pem> key=<pem>] [<donation_addr>]
+        if not daemon.network:
+            return "error: cannot run fusion server without an SPV server connection"
+        try:
+            return self.token_fusing.start_server_from_args(daemon.network, config.get('subargs', ()))
+        except Exception as e:
+            return f'error: {str(e)}'
+
+    @daemon_command
+    def fusion_token_server_stop(self, daemon, config):
+        if not self.token_fusing.stop_server():
+            return 'warning: shutdown incomplete (server or controller still exiting)'
+        return 'ok'
+
+    @daemon_command
+    def fusion_token_server_status(self, daemon, config):
+        pools = self.token_fusing.server_pools()
+        if pools is None:
+            if self.token_fusing.is_server_draining():
+                return "CashTokenFusion server shutting down (draining active threads)"
+            return "CashTokenFusion server not running"
+        return dict(poolsizes = pools)
 
     @daemon_command
     def fusion_server_status(self, daemon, config):

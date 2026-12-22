@@ -49,6 +49,7 @@ from electroncash_gui.qt.util import (
     Buttons, CancelButton, CloseButton, ColorScheme, OkButton, WaitingDialog, WindowModalDialog)
 from electroncash_gui.qt.utils import PortValidator, UserPortValidator
 
+from . import token_qt, token_wallet
 from .conf import Conf, Global
 from .fusion import can_fuse_from, can_fuse_to
 from .server import Params
@@ -76,9 +77,27 @@ class Plugin(FusionPlugin, QObject):
         QObject.__init__(self)  # parentless top-level QObject. We need this type for the signal.
         FusionPlugin.__init__(self, *args, **kwargs) # gives us self.config
         self.widgets = weakref.WeakSet() # widgets we made, that need to be hidden & deleted when plugin is disabled
+        self._token_prep_dialogs = weakref.WeakKeyDictionary()
         self._hide_history_txs = Global(self.config).hide_history_txs
+        self.token_fusing.on_prepare_needed = lambda w, p: do_in_main_thread(self._show_auto_prepare_dialog, w, p)
+
+    def _show_auto_prepare_dialog(self, wallet, plan):
+        if (not self.active or not token_wallet.get_auto_prepare(wallet)
+                or not self.token_fusing.is_autofusing(wallet) or self.token_fusing.live_fusions(wallet)):
+            return
+        existing = self._token_prep_dialogs.get(wallet)
+        try:
+            if existing is not None and not getattr(existing, '_closed', False) and existing.isVisible():
+                return
+        except RuntimeError:
+            pass
+        win = self.window_for_wallet(wallet)
+        dlg = token_qt.open_prepare_dialog(self, wallet, win, plan) if win is not None else None
+        if dlg is not None:
+            self._token_prep_dialogs[wallet] = dlg
 
     def on_close(self):
+        self.token_fusing.on_prepare_needed = None
         super().on_close()
         if not self.gui:  # can happen if is_available() is False
             return
@@ -137,6 +156,9 @@ class Plugin(FusionPlugin, QObject):
 
         coins = wallet.get_utxos(addrs, exclude_frozen=True, mature=True, confirmed_only=True, exclude_slp=True,
                                  exclude_tokens=True)
+        protected = token_wallet.identity_outpoints(wallet)
+        if protected:
+            coins = [c for c in coins if (c['prevout_hash'], c['prevout_n']) not in protected]
 
         def start_fusion():
             def do_it(password):
@@ -225,6 +247,8 @@ class Plugin(FusionPlugin, QObject):
                 if window:
                     wallet = window.wallet
                     Conf(wallet).spend_only_fused_coins = b
+                    if hasattr(window, 'update_sent_token_combobox'):
+                        window.update_sent_token_combobox()  # update token pool before fee/max recalculation
                     window.do_update_fee()  # trigger send tab to re-calculate things
             spend_only_fused_chk.toggled.connect(on_chk)
             self.widgets.add(spend_only_fused_chk)
@@ -232,18 +256,21 @@ class Plugin(FusionPlugin, QObject):
         want_autofuse = Conf(wallet).autofuse
         self.add_wallet(wallet, window.gui_object.get_cached_password(wallet))
         sbbtn.update_state()
+        if hasattr(window, 'update_sent_token_combobox'):
+            window.update_sent_token_combobox()  # the send tab's tokens, now that spendable_token_filter can see
 
         # Set up the utxo_list column
         self.patch_utxo_list(window.utxo_list)
 
-        # prompt for password if auto-fuse was enabled
-        if want_autofuse and not self.is_autofusing(wallet):
+        # prompt for password if auto-fuse was enabled (BCH CashFusion or CashTokenFusion)
+        if (want_autofuse and not self.is_autofusing(wallet)) or self.token_fusing.wants_password(wallet):
             def callback(password):
-                self.enable_autofusing(wallet, password)
-                button = window._cashfusion_button()
-                if button: button.update_state()
+                if want_autofuse:
+                    self.enable_autofusing(wallet, password)
+                self.token_fusing.password_given(wallet, password)
+                self.update_wallet_fusion_ui(wallet)
             d = PasswordDialog(wallet, _("Previously you had auto-fusion enabled on this wallet. If you would like to keep auto-fusing in the background, enter your password."),
-                               callback_ok = callback)
+                               callback_ok = callback, callback_cancel = lambda d: self.token_fusing.password_refused(wallet))
             d.show()
             self.widgets.add(d)
 
@@ -301,22 +328,26 @@ class Plugin(FusionPlugin, QObject):
             return
 
         wallet = utxo_list.wallet
-        fuse_depth = Conf(wallet).fuse_depth
         frozenstring = item.data(0, utxo_list.DataRoles.frozen_flags) or ""
-        is_slp = 's' in frozenstring
-        is_cashtoken = 't' in frozenstring
-        is_fused = self.is_fuz_coin(wallet, utxo, require_depth=fuse_depth-1)
-        is_partially_fused = is_fused if fuse_depth <= 1 else self.is_fuz_coin(wallet, utxo)
-
         item.setIcon(col, QIcon())
-        if is_slp:
+        if 's' in frozenstring:
             item.setText(col, _("SLP Token"))
-        elif is_cashtoken:
-            item.setText(col, _("CashToken"))
-        elif is_fused:
+            return
+        if 't' in frozenstring:
+            text, icon_kind, tooltip = token_qt.token_coin_status(self, wallet, utxo)
+            item.setText(col, text)
+            item.setToolTip(col, tooltip)
+            if icon_kind is True:
+                item.setIcon(col, icon_fusion_logo)
+            elif icon_kind == 'partial':
+                item.setIcon(col, icon_fusion_logo_gray)
+            return
+
+        fuse_depth = Conf(wallet).fuse_depth
+        if self.is_fuz_coin(wallet, utxo, require_depth=fuse_depth-1):
             item.setText(col, _("Fused"))
             item.setIcon(col, icon_fusion_logo)
-        elif is_partially_fused:
+        elif fuse_depth > 1 and self.is_fuz_coin(wallet, utxo):
             count = self.get_coin_fuz_count(wallet, utxo, require_depth=fuse_depth-1)
             item.setText(col, _("Partial {count}/{total}").format(count=count, total=fuse_depth))
             item.setIcon(col, icon_fusion_logo_gray)
@@ -340,9 +371,6 @@ class Plugin(FusionPlugin, QObject):
             return
 
         wallet = window.wallet
-        if not Conf(wallet).spend_only_fused_coins or not self.wallet_can_fuse(wallet):
-            return
-
         # external_coins_addresses is only ever used if they are doing a sweep. in which case we always allow the coins
         # involved in the sweep
         external_coin_addresses = set()
@@ -351,35 +379,71 @@ class Plugin(FusionPlugin, QObject):
                 a = Address.from_pubkey(pubkey)
                 external_coin_addresses.add(a)
 
-        # we can ONLY spend fused coins + ununfused living on a fused coin address
+        try:
+            if not Conf(wallet).spend_only_fused_coins or not self.wallet_can_fuse(wallet):
+                return
+        except Exception:
+            coins[:] = [c for c in coins if c['address'] in external_coin_addresses]
+            raise
+
+        # we can ONLY spend fused coins + unfused living on a fused coin address
         fuz_adrs_seen = set()
         fuz_coins_seen = set()
         with wallet.lock:
-            for coin in coins.copy():
-                if coin['address'] in external_coin_addresses:
-                    # completely bypass this filter for external keypair dict
-                    # which is only used for sweep dialog in send tab
-                    continue
+            if (not hasattr(wallet, '_cashfusion_is_fuz_txid_cache')
+                    or not hasattr(wallet, '_cashfusion_address_cache')):
+                # Fail closed if wallet fusion caches are not initialized (preserve only external sweep coins).
+                coins[:] = [c for c in coins if c['address'] in external_coin_addresses]
+                return
+            try:
+                kept = []
                 fuse_depth = Conf(wallet).fuse_depth
-                is_fuz_adr = self.is_fuz_address(wallet, coin['address'], require_depth=fuse_depth-1)
-                if is_fuz_adr:
-                    fuz_adrs_seen.add(coin['address'])
-                # we allow coins sitting on a fused address to be "spent as fused"
-                if not self.is_fuz_coin(wallet, coin, require_depth=fuse_depth-1) and not is_fuz_adr:
-                    coins.remove(coin)
-                else:
-                    fuz_coins_seen.add(get_coin_name(coin))
-            # Force co-spending of other coins sitting on a fuzed address
-            for adr in fuz_adrs_seen:
-                adr_coins = wallet.get_addr_utxo(adr)
-                for name, adr_coin in adr_coins.items():
-                    if (name not in fuz_coins_seen
-                            and not adr_coin['is_frozen_coin']
-                            and adr_coin.get('token_data') is None
-                            and adr_coin.get('slp_token') is None
-                            and not adr_coin.get('coinbase')):
-                        coins.append(adr_coin)
-                        fuz_coins_seen.add(name)
+                confirmed_only = bool(window.config.get('confirmed_only', False))
+                frozen_addrs = getattr(wallet, 'frozen_addresses', ())
+                live_by_addr = {}
+                for coin in coins:
+                    if coin['address'] in external_coin_addresses:
+                        # completely bypass this filter for external keypair dict
+                        # which is only used for sweep dialog in send tab
+                        kept.append(coin)
+                        continue
+                    adr = coin['address']
+                    if adr in frozen_addrs:
+                        continue
+                    adr_utxos = live_by_addr.get(adr)
+                    if adr_utxos is None:
+                        adr_utxos = wallet.get_addr_utxo(adr)
+                        live_by_addr[adr] = adr_utxos
+                    cname = get_coin_name(coin)
+                    live_coin = adr_utxos.get(cname)
+                    if live_coin is None or live_coin.get('is_frozen_coin'):
+                        continue
+                    if confirmed_only and live_coin.get('height', 0) <= 0:
+                        continue
+                    is_fuz_adr = self.is_fuz_address(wallet, adr, require_depth=fuse_depth-1)
+                    if is_fuz_adr:
+                        fuz_adrs_seen.add(adr)
+                    # we allow coins sitting on a fused address to be "spent as fused"
+                    if self.is_fuz_coin(wallet, live_coin, require_depth=fuse_depth-1) or is_fuz_adr:
+                        kept.append(live_coin)
+                        fuz_coins_seen.add(cname)
+                # Force co-spending of other coins sitting on a fuzed address
+                for adr in fuz_adrs_seen:
+                    adr_coins = live_by_addr[adr]
+                    for name, adr_coin in adr_coins.items():
+                        if (name not in fuz_coins_seen
+                                and not adr_coin.get('is_frozen_coin')
+                                and (not confirmed_only or adr_coin.get('height', 0) > 0)
+                                and adr_coin.get('token_data') is None
+                                and adr_coin.get('slp_token') is None
+                                and not adr_coin.get('coinbase')):
+                            kept.append(adr_coin)
+                            fuz_coins_seen.add(name)
+                coins[:] = kept
+            except Exception:
+                # run_hook swallows exceptions; clear non-external coins first so we never fail open.
+                coins[:] = [c for c in coins if c['address'] in external_coin_addresses]
+                raise
 
     @hook
     def not_enough_funds_extra(self, window) -> Optional[str]:
@@ -401,6 +465,150 @@ class Plugin(FusionPlugin, QObject):
                 total_bch=window.format_amount(total) + ' ' + window.base_unit(),
                 n_coins=n_coins
             )
+
+    @hook
+    def token_send_form_setup(self, form):
+        """ The Send Tokens dialog: a "Send only fused tokens" checkbox for this dialog, which starts as
+        "Spend only fused coins" of the send tab. """
+        if not self.active or form.form_mode != form.FormMode.send or not self.wallet_can_fuse(form.wallet):
+            return
+        chk = QCheckBox(_("Send only fused tokens"))
+        chk.setToolTip(_("Only tokens that have reached the selected fusion depth are available."
+                         " BCH fees can use fused coins and other coins at the same addresses."
+                         "\nDefaults to the Send tab's \"Spend only fused coins\" setting."))
+        chk.setChecked(self.sends_only_fused(form))
+
+        def on_chk(b):
+            form._cashfusion_only_fused = b
+            form.reload_utxos()
+        chk.toggled.connect(on_chk)
+        form.extra_plugin_controls_hbox.addWidget(chk)
+        self.widgets.add(chk)
+
+    def sends_only_fused(self, form):
+        if not hasattr(form, '_cashfusion_only_fused'):
+            form._cashfusion_only_fused = bool(form.form_mode == form.FormMode.send
+                                               and self.wallet_can_fuse(form.wallet)
+                                               and Conf(form.wallet).spend_only_fused_coins)
+        return form._cashfusion_only_fused
+
+    @hook
+    def token_send_coin_filter(self, form, coins):
+        """ The Send Tokens dialog's token and BCH coins: only fused ones while "Send only fused tokens" is
+        checked. """
+        if not self.active:
+            return
+        try:
+            only_fused = self.sends_only_fused(form)
+        except Exception:
+            coins.clear()
+            raise
+        if only_fused:
+            cfg = getattr(getattr(form, 'parent', None), 'config', None) or getattr(form, 'config', None)
+            confirmed_only = bool(cfg.get('confirmed_only', False)) if cfg is not None else False
+            self.keep_fused(form.wallet, coins, confirmed_only=confirmed_only)
+
+    @hook
+    def spendable_token_filter(self, window, utxos):
+        """ The send tab's token coins: only fused ones with "Spend only fused coins" (its BCH coins go through
+        spendable_coin_filter). """
+        if not self.active:
+            return
+        wallet = window.wallet
+        try:
+            only_fused = bool(Conf(wallet).spend_only_fused_coins and self.wallet_can_fuse(wallet))
+        except Exception:
+            utxos.clear()
+            raise
+        if only_fused:
+            cfg = getattr(window, 'config', None)
+            confirmed_only = bool(cfg.get('confirmed_only', False)) if cfg is not None else False
+            self.keep_fused(wallet, utxos, confirmed_only=confirmed_only)
+
+    def keep_fused(self, wallet, coins, *, confirmed_only=False):
+        """ Leaves in `coins` the fused ones: a token coin once fused to its CashTokenFusion depth, a BCH coin as
+        "Spend only fused coins" takes it. Fails closed if caches are missing or classification/config raises. """
+        with wallet.lock:
+            if (not hasattr(wallet, '_cashfusion_is_fuz_txid_cache')
+                    or not hasattr(wallet, '_cashfusion_address_cache')):
+                coins.clear()
+                return
+            try:
+                bch_depth = max(0, Conf(wallet).fuse_depth - 1)
+                tok_depth = max(0, token_wallet.get_fuse_depth(wallet) - 1)
+                frozen_addrs = getattr(wallet, 'frozen_addresses', ())
+                live_by_addr = {}
+                kept = []
+                for coin in coins:
+                    adr = coin.get('address')
+                    if adr is None or adr in frozen_addrs:
+                        continue
+                    adr_utxos = live_by_addr.get(adr)
+                    if adr_utxos is None:
+                        adr_utxos = wallet.get_addr_utxo(adr)
+                        live_by_addr[adr] = adr_utxos
+                    live_coin = adr_utxos.get(get_coin_name(coin))
+                    if live_coin is None or live_coin.get('is_frozen_coin'):
+                        continue
+                    if confirmed_only and live_coin.get('height', 0) <= 0:
+                        continue
+                    if live_coin.get('token_data') is not None:
+                        if not live_coin['token_data'].has_nft() and self.is_fuz_coin(wallet, live_coin, require_depth=tok_depth):
+                            kept.append(live_coin)
+                    else:
+                        if (self.is_fuz_coin(wallet, live_coin, require_depth=bch_depth)
+                                or self.is_fuz_address(wallet, adr, require_depth=bch_depth)):
+                            kept.append(live_coin)
+                coins[:] = kept
+            except Exception:
+                coins.clear()
+                raise
+
+    @hook
+    def token_send_not_enough_funds_extra(self, form) -> Optional[str]:
+        """ Explain unfused token or BCH coins excluded by "Send only fused tokens" on "Not enough funds". """
+        if not self.active or not self.sends_only_fused(form):
+            return
+        window = form.parent
+        # Diagnose token shortages from the exact same live candidate population
+        # used by SendTokenForm.make_token_send_spec so candidate sources cannot diverge.
+        kept_live = form.live_token_utxos(apply_plugin_filter=True)
+        kept_live_names = {form.get_outpoint_longname(u) for u in kept_live}
+        live_totals = {}
+        for u in kept_live:
+            td = u.get('token_data')
+            if td is not None and td.amount > 0:
+                tid = td.id_hex
+                live_totals[tid] = live_totals.get(tid, 0) + td.amount
+        short_tids = {tid for tid, req in form.token_fungible_to_spend.items()
+                      if req > live_totals.get(tid, 0)}
+        missing_nfts = {name for names in getattr(form, 'token_nfts_selected', {}).values()
+                        for name in names if name not in kept_live_names}
+        if short_tids or missing_nfts:
+            all_eligible = form.live_token_utxos(apply_plugin_filter=False, source=form.all_token_utxos)
+            kept_all = list(all_eligible)
+            self.token_send_coin_filter(form, kept_all)
+            kept_all_names = {form.get_outpoint_longname(u) for u in kept_all}
+            left_tok = sum(1 for u in all_eligible
+                           if form.get_outpoint_longname(u) not in kept_all_names
+                           and (form.get_outpoint_longname(u) in missing_nfts
+                                or (u.get('token_data') is not None
+                                    and u['token_data'].amount > 0
+                                    and u['token_data'].id_hex in short_tids)))
+            if left_tok:
+                return ngettext("{n_coins} unfused token coin left out",
+                                "{n_coins} unfused token coins left out", left_tok).format(n_coins=left_tok)
+            return None
+        coins = form.wallet.get_spendable_coins(None, window.config)
+        kept = list(coins)
+        self.token_send_coin_filter(form, kept)
+        kept = {(c['prevout_hash'], c['prevout_n']) for c in kept}
+        left_out = [c for c in coins if (c['prevout_hash'], c['prevout_n']) not in kept]
+        if left_out:
+            return ngettext("{total_bch} in {n_coins} unfused coin left out",
+                            "{total_bch} in {n_coins} unfused coins left out", len(left_out)).format(
+                total_bch=window.format_amount(sum(c['value'] for c in left_out)) + ' ' + window.base_unit(),
+                n_coins=len(left_out))
 
     @hook
     def on_close_window(self, window):
@@ -429,6 +637,7 @@ class Plugin(FusionPlugin, QObject):
     @hook
     def on_new_password(self, window, old, new):
         wallet = window.wallet
+        self.token_fusing.new_password(wallet, new)
         if self.is_autofusing(wallet):
             try:
                 self.enable_autofusing(wallet, new)
@@ -483,6 +692,15 @@ class Plugin(FusionPlugin, QObject):
             strong_window = wallet and wallet.weak_window and wallet.weak_window()
             if strong_window:
                 strong_window.utxo_list.update()  # this is rate_limited so it's ok to call it many times in rapid succession.
+                if hasattr(strong_window, 'update_sent_token_combobox'):
+                    strong_window.update_sent_token_combobox()
+                send_form = getattr(strong_window, '_send_token_form', None)
+                if send_form is not None:
+                    try:
+                        if send_form.form_mode == send_form.FormMode.send and send_form.isVisible():
+                            send_form.reload_utxos()
+                    except RuntimeError:
+                        pass
 
         do_in_main_thread(update_coins_tab, wallet)
 
@@ -557,6 +775,89 @@ class Plugin(FusionPlugin, QObject):
             # Tor is good
             do_in_main_thread(self._maybe_prompt_user_if_they_want_integrated_tor_if_no_tor_found, wallet)
 
+    def maybe_prompt_tor_for_tokens(self, wallet):
+        if self.token_fusing.is_autofusing(wallet):
+            srv = self.token_fusing.get_server()
+            if srv is not None and not token_wallet.is_local_host(srv[0]):
+                do_in_main_thread(self._maybe_prompt_user_if_they_want_integrated_tor_if_no_tor_found, wallet)
+
+    def prompt_password(self, wallet, message):
+        has_pw, password = Plugin.get_cached_pw(wallet)
+        if has_pw and password is None:
+            pd = PasswordDialog(wallet, message)
+            self.widgets.add(pd)
+            password = pd.run()
+            del pd
+            if password is None or not self.active:
+                return False, None
+        return True, password
+
+    def _confirm_stop_running(self, wallet, running, parent=None):
+        if not running:
+            return
+        p = parent or Plugin.get_suitable_dialog_window_parent(wallet)
+        res = QMessageBox.question(
+            p, _("Disabling automatic Cash Fusions"),
+            _("New automatic fusions will not be started, but you have {num} currently in progress."
+              " Would you like to signal them to stop?").format(num=len(running)))
+        if res == QMessageBox.Yes:
+            for f in running:
+                f.stop('Stop requested by user')
+
+    def update_wallet_fusion_ui(self, wallet, *, clear_paused=False):
+        window = self.window_for_wallet(wallet)
+        button = window and getattr(window, '_cashfusion_button', None) and window._cashfusion_button()
+        if button and isinstance(button, FusionButton):
+            try:
+                if clear_paused:
+                    button._paused_targets = None
+                button.update_state()
+            except RuntimeError:
+                pass
+        win = getattr(wallet, '_cashfusion_settings_window', None)
+        if win is not None:
+            try:
+                win._sync_autofuse_controls()
+                win.token_wallet_box.sync_status()
+            except RuntimeError:
+                pass
+
+    def _try_enable(self, target, wallet, password, *, after=None):
+        try:
+            target.enable_autofusing(wallet, password)
+        except InvalidPassword:
+            return False
+        if after is not None:
+            after(wallet)
+        return True
+
+    def _set_autofuse(self, target, wallet, enable, prompt, *, parent=None, clear_paused=True, after=None):
+        changed = False
+        if enable:
+            if not target.is_autofusing(wallet):
+                ok, password = self.prompt_password(wallet, prompt)
+                if ok:
+                    changed = self._try_enable(target, wallet, password, after=after)
+        else:
+            was_on = target.is_autofusing(wallet)
+            running = target.disable_autofusing(wallet)
+            changed = was_on or bool(running)
+            self._confirm_stop_running(wallet, running, parent=parent)
+        self.update_wallet_fusion_ui(wallet, clear_paused=(clear_paused and changed))
+        return target.is_autofusing(wallet)
+
+    def set_bch_autofuse(self, wallet, enable, *, parent=None, clear_paused=True):
+        return self._set_autofuse(
+            self, wallet, enable,
+            _("To perform auto-fusion in the background, please enter your password."),
+            parent=parent, clear_paused=clear_paused)
+
+    def set_token_autofuse(self, wallet, enable, *, parent=None, clear_paused=True):
+        return self._set_autofuse(
+            self.token_fusing, wallet, enable,
+            _("To fuse tokens in the background, please enter your password."),
+            parent=parent, clear_paused=clear_paused, after=self.maybe_prompt_tor_for_tokens)
+
     _integrated_tor_timer = None
     def _maybe_prompt_user_if_they_want_integrated_tor_if_no_tor_found(self, wallet):
         if self._integrated_tor_timer:
@@ -624,7 +925,7 @@ class Plugin(FusionPlugin, QObject):
     def history_list_filter(self, history_list, h_item, label):
         # NB: 'h_item' might be None due to performance reasons
         if self._hide_history_txs:
-            return bool(label.startswith("CashFusion "))  # this string is not translated for performance reasons
+            return bool(label.startswith(("CashFusion ", "CashTokenFusion ")))  # not translated for performance reasons
         return None
 
     @hook
@@ -766,16 +1067,19 @@ class FusionButton(StatusBarButton):
         self.wallet = wallet
 
         self.server_error : tuple = None
+        self._paused_targets = None
 
         self.icon_autofusing_on = icon_fusion_logo
         self.icon_autofusing_off = icon_fusion_logo_gray
         self.icon_fusing_problem = self.style().standardIcon(QStyle.SP_MessageBoxWarning)
 
-#        title = QWidgetAction(self)
-#        title.setDefaultWidget(QLabel("<i>" + _("CashFusion") + "</i>"))
-        self.action_toggle = QAction(_("Auto-Fuse in Background"))
-        self.action_toggle.setCheckable(True)
-        self.action_toggle.triggered.connect(self.toggle_autofuse)
+        self.action_toggle_bch = QAction(_("Auto-Fuse BCH"), self)
+        self.action_toggle_bch.setCheckable(True)
+        self.action_toggle_bch.triggered.connect(self.toggle_bch_autofuse)
+        self.action_toggle = self.action_toggle_bch
+        self.action_toggle_tokens = QAction(_("Auto-Fuse CashTokens"), self)
+        self.action_toggle_tokens.setCheckable(True)
+        self.action_toggle_tokens.triggered.connect(self.toggle_token_autofuse)
         action_separator1 = QAction(self); action_separator1.setSeparator(True)
         action_wsettings = QAction(_("Wallet Fusion Settings..."), self)
         action_wsettings.triggered.connect(self.show_wallet_settings)
@@ -785,7 +1089,7 @@ class FusionButton(StatusBarButton):
         action_util = QAction(_("Fusions..."), self)
         action_util.triggered.connect(self.plugin.show_util_window)
 
-        self.addActions([self.action_toggle, action_separator1,
+        self.addActions([self.action_toggle_bch, self.action_toggle_tokens, action_separator1,
                          action_wsettings, action_settings,
                          action_separator2, action_util])
 
@@ -794,19 +1098,30 @@ class FusionButton(StatusBarButton):
         self.update_state()
 
     def update_state(self):
-        autofuse = self.plugin.is_autofusing(self.wallet)
-        self.action_toggle.setChecked(autofuse)
-        if autofuse:
-            self.setIcon(self.icon_autofusing_on)
-            self.setToolTip(_('CashFusion is fusing in the background for this wallet'))
-            self.setStatusTip(_('CashFusion Auto-fusion - Enabled'))
-        else:
-            self.setIcon(self.icon_autofusing_off)
-            self.setToolTip(_('Auto-fusion is paused for this wallet (click to enable)'))
-            self.setStatusTip(_('CashFusion Auto-fusion - Disabled (click to enable)'))
+        bch = self.plugin.is_autofusing(self.wallet)
+        tokens = self.plugin.token_fusing.is_autofusing(self.wallet)
+        self.action_toggle_bch.setChecked(bch)
+        self.action_toggle_tokens.setChecked(tokens)
+        state_copy = {
+            (True, True): (
+                _('CashFusion is fusing BCH and CashTokens in the background for this wallet'),
+                _('CashFusion Auto-fusion (BCH & CashTokens) - Enabled')),
+            (True, False): (
+                _('CashFusion is fusing BCH in the background for this wallet'),
+                _('CashFusion Auto-fusion (BCH) - Enabled')),
+            (False, True): (
+                _('CashFusion is fusing CashTokens in the background for this wallet'),
+                _('CashFusion Auto-fusion (CashTokens) - Enabled')),
+            (False, False): (
+                _('Auto-fusion is paused for this wallet (click to enable)'),
+                _('CashFusion Auto-fusion - Disabled (click to enable)')),
+        }
+        tip, status = state_copy[(bch, tokens)]
+        self.setIcon(self.icon_autofusing_on if (bch or tokens) else self.icon_autofusing_off)
         if self.server_error:
-            self.setToolTip(_('CashFusion') + ": " + ', '.join(self.server_error))
-            self.setStatusTip(_('CashFusion') + ": " + ', '.join(self.server_error))
+            tip = status = _('CashFusion') + ": " + ', '.join(self.server_error)
+        self.setToolTip(tip)
+        self.setStatusTip(status)
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -826,34 +1141,40 @@ class FusionButton(StatusBarButton):
                 p.end()
                 del p
 
+    def toggle_bch_autofuse(self):
+        self.plugin.set_bch_autofuse(self.wallet, not self.plugin.is_autofusing(self.wallet), clear_paused=True)
+
+    def toggle_token_autofuse(self):
+        self.plugin.set_token_autofuse(self.wallet, not self.plugin.token_fusing.is_autofusing(self.wallet),
+                                       clear_paused=True)
+
     def toggle_autofuse(self):
         plugin = self.plugin
-        autofuse = plugin.is_autofusing(self.wallet)
-        if not autofuse:
-            has_pw, password = Plugin.get_cached_pw(self.wallet)
-            if has_pw and password is None:
-                # Fixme: See if we can not use a blocking password dialog here.
-                pd = PasswordDialog(self.wallet, _("To perform auto-fusion in the background, please enter your password."))
-                self.plugin.widgets.add(pd)  # just in case this plugin is unloaded while this dialog is up
-                password = pd.run()
-                del pd
-                if password is None or not plugin.active:  # must check plugin.active because user can theoretically kill plugin from another window while the above password dialog is up
-                    return
-            try:
-                plugin.enable_autofusing(self.wallet, password)
-            except InvalidPassword:
-                ''' Somehow the password changed from underneath us. Silenty ignore. '''
-        else:
-            running = plugin.disable_autofusing(self.wallet)
-            if running:
-                res = QMessageBox.question(Plugin.get_suitable_dialog_window_parent(self.wallet),
-                                           _("Disabling automatic Cash Fusions"),
-                                           _("New automatic fusions will not be started, but you have {num} currently in progress."
-                                             " Would you like to signal them to stop?").format(num=len(running)) )
-                if res == QMessageBox.Yes:
-                    for f in running:
-                        f.stop('Stop requested by user')
-        self.update_state()
+        bch = plugin.is_autofusing(self.wallet)
+        tokens = plugin.token_fusing.is_autofusing(self.wallet)
+        if bch or tokens:
+            self._paused_targets = (bch, tokens)
+            running = []
+            if bch:
+                running.extend(plugin.disable_autofusing(self.wallet))
+            if tokens:
+                running.extend(plugin.token_fusing.disable_autofusing(self.wallet))
+            plugin._confirm_stop_running(self.wallet, running)
+            plugin.update_wallet_fusion_ui(self.wallet, clear_paused=False)
+            return
+        want_bch, want_tokens = self._paused_targets or (True, False)
+        ok, password = plugin.prompt_password(
+            self.wallet, _("To perform auto-fusion in the background, please enter your password."))
+        if not ok:
+            self.update_state()
+            return
+        any_enabled = False
+        if want_bch:
+            any_enabled = plugin._try_enable(plugin, self.wallet, password) or any_enabled
+        if want_tokens:
+            any_enabled = plugin._try_enable(plugin.token_fusing, self.wallet, password,
+                                             after=plugin.maybe_prompt_tor_for_tokens) or any_enabled
+        plugin.update_wallet_fusion_ui(self.wallet, clear_paused=any_enabled)
 
     def show_wallet_settings(self):
         win = getattr(self.wallet, '_cashfusion_settings_window', None)
@@ -963,6 +1284,17 @@ class SettingsWidget(QWidget):
         self.cb_tor_auto = QCheckBox(_('Autodetect'))
         self.cb_tor_auto.clicked.connect(self.cb_tor_auto_clicked)
         hbox.addWidget(self.cb_tor_auto)
+
+        # the server for fusing tokens (token_qt.py), in a column with the box above so that the two are equally
+        # wide
+        self.token_server_box = token_qt.TokenServerBox(self.plugin)
+        column = QWidget()
+        column_layout = QVBoxLayout(column)
+        column_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.removeWidget(box)
+        column_layout.addWidget(box)
+        column_layout.addWidget(self.token_server_box)
+        main_layout.addWidget(column, 0, Qt.AlignTop | Qt.AlignHCenter)
 
         btn = QPushButton(_("Fusions...")); btn.setDefault(False); btn.setAutoDefault(False)
         btn.clicked.connect(self.plugin.show_util_window)
@@ -1074,6 +1406,7 @@ class SettingsWidget(QWidget):
 
     def refresh(self):
         self.update_server()
+        self.token_server_box.update_server()
         self.update_tor()
         self.update_server_widget_visibility()
         self.update_server_error()
@@ -1146,13 +1479,33 @@ class WalletSettingsDialog(WindowModalDialog):
 
         main_layout = QVBoxLayout(self)
 
+        self.gb_autofuse = gb = QGroupBox(_("Auto-Fusion"))
+        hbox = QHBoxLayout(gb)
+        self.chk_autofuse_bch = QCheckBox(_("Fuse BCH"))
+        self.chk_autofuse_bch.setToolTip(_("Automatically fuse plain BCH coins in the background."))
+        self.chk_autofuse_bch.clicked.connect(self.clicked_autofuse_bch)
+        hbox.addWidget(self.chk_autofuse_bch)
+        hbox.addSpacing(16)
+        self.chk_autofuse_tokens = QCheckBox(_("Fuse CashTokens"))
+        self.chk_autofuse_tokens.setToolTip(token_qt.token_autofuse_tooltip())
+        self.chk_autofuse_tokens.clicked.connect(self.clicked_autofuse_tokens)
+        hbox.addWidget(self.chk_autofuse_tokens)
+        hbox.addStretch(1)
+        main_layout.addWidget(gb)
+
+        self.tabs = QTabWidget()
+        main_layout.addWidget(self.tabs, 1)
+
+        self.bch_tab = QWidget()
+        bch_layout = QVBoxLayout(self.bch_tab)
+
         hbox = QHBoxLayout()
         hbox.addWidget(QLabel(_('Fusion mode:')))
         self.mode_cb = mode_cb = QComboBox()
 
         hbox.addWidget(mode_cb)
 
-        main_layout.addLayout(hbox)
+        bch_layout.addLayout(hbox)
 
         self.gb_fuse_depth = gb = QGroupBox(_("Fusion Rounds"))
         gb.setToolTip(_("If checked, CashFusion will fuse each coin this many times.\n"
@@ -1169,7 +1522,7 @@ class WalletSettingsDialog(WindowModalDialog):
         hbox.addWidget(sb)
         chk.toggled.connect(self.edited_fuse_depth)
         sb.valueChanged.connect(self.edited_fuse_depth)
-        main_layout.addWidget(gb)
+        bch_layout.addWidget(gb)
 
         self.gb_coinbase = gb = QGroupBox(_("Coinbase Coins"))
         vbox = QVBoxLayout(gb)
@@ -1181,11 +1534,11 @@ class WalletSettingsDialog(WindowModalDialog):
         # one coinbase coin, indicating a miner's wallet. For most users the
         # coinbase checkbox is confusing, which is why we prefer to hide it.
         gb.setHidden(True)
-        main_layout.addWidget(gb)
+        bch_layout.addWidget(gb)
 
 
         box = QGroupBox(_("Self-Fusing"))
-        main_layout.addWidget(box)
+        bch_layout.addWidget(box)
         slayout = QVBoxLayout(box)
 
         lbl = QLabel(_("Allow this wallet to participate multiply in the same fusion round?"))
@@ -1203,7 +1556,7 @@ class WalletSettingsDialog(WindowModalDialog):
 
 
         self.stacked_layout = stacked_layout = QStackedLayout()
-        main_layout.addLayout(stacked_layout)
+        bch_layout.addLayout(stacked_layout)
 
         # Stacked Layout pages ...
 
@@ -1308,6 +1661,18 @@ class WalletSettingsDialog(WindowModalDialog):
         self.cb_autofuse_only_all_confirmed.clicked.connect(self.clicked_confirmed_only)
 
         # / end pages
+        self.tabs.addTab(self.bch_tab, _("BCH"))
+
+        # the wallet's tokens (token_qt.py)
+        self.tokens_tab = QWidget()
+        tokens_layout = QVBoxLayout(self.tokens_tab)
+        self.token_wallet_box = token_qt.TokenWalletBox(
+            self.plugin, self.wallet, token_meta=getattr(main_window, 'token_meta', None),
+            on_state_changed=self._sync_autofuse_controls, window=main_window)
+        tokens_layout.addWidget(self.token_wallet_box)
+        self.tabs.addTab(self.tokens_tab, _("CashTokens"))
+        if self.plugin.token_fusing.is_autofusing(self.wallet) and not self.plugin.is_autofusing(self.wallet):
+            self.tabs.setCurrentWidget(self.tokens_tab)
 
         cbut = CloseButton(self)
         main_layout.addLayout(Buttons(cbut))
@@ -1335,6 +1700,21 @@ class WalletSettingsDialog(WindowModalDialog):
         )
         self.show_message(low_warn_message, title=_('Help'), rich_text=True)
 
+    def _sync_autofuse_controls(self):
+        for chk, val in ((self.chk_autofuse_bch, self.plugin.is_autofusing(self.wallet)),
+                         (self.chk_autofuse_tokens, self.plugin.token_fusing.is_autofusing(self.wallet))):
+            chk.blockSignals(True)
+            chk.setChecked(val)
+            chk.blockSignals(False)
+
+    def clicked_autofuse_bch(self, checked):
+        self.plugin.set_bch_autofuse(self.wallet, checked, parent=self)
+
+    def clicked_autofuse_tokens(self, checked):
+        enabled = self.plugin.set_token_autofuse(self.wallet, checked, parent=self)
+        if enabled and not self.token_wallet_box.chosen:
+            self.tabs.setCurrentWidget(self.tokens_tab)
+
     def _on_mode_changed(self, idx : int):
         self.conf.fusion_mode = self.idx2confkey[idx]  # will raise on bad idx, which indicates programming error.
         self.refresh()
@@ -1358,20 +1738,29 @@ class WalletSettingsDialog(WindowModalDialog):
             if idx == idx_custom:
                 if not self.stacked_layout.itemAt(idx_custom):
                     self.stacked_layout.insertWidget(idx_custom, self.custom_page_w)
+                self.custom_page_w.show()
             elif self.stacked_layout.count()-1 == idx_custom:
                 self.stacked_layout.takeAt(idx_custom)
+                self.custom_page_w.hide()
             self.stacked_layout.setCurrentIndex(idx)
             self.mode_cb.setCurrentIndex(idx)
         except KeyError as e:
             # should never happen because settings object filters out unknown modes
             raise RuntimeError(f"INTERNAL ERROR: Unknown fusion mode: '{mode}'") from e
 
+        self.bch_tab.layout().invalidate()
+        self.bch_tab.layout().activate()
+        self.bch_tab.updateGeometry()
+        self.tabs.updateGeometry()
+        self.layout().invalidate()
+        self.layout().activate()
         self.updateGeometry()
         self.resize(self.sizeHint())
 
         return idx == idx_custom
 
     def refresh(self):
+        self.token_wallet_box.refresh()
         eligible, ineligible, sum_value, has_unconfirmed, has_coinbase = select_coins(self.wallet)
 
         select_type, select_amount = self.conf.selector
@@ -1502,10 +1891,11 @@ class WalletSettingsDialog(WindowModalDialog):
         oldsel = self.conf.self_fuse_players
         if oldsel != sel:
             self.conf.self_fuse_players = sel
-            for f in self.wallet._fusions:
-                # we have to stop waiting fusions since the tags won't overlap.
-                # otherwise, the user will end up self fusing way too much.
-                f.stop('User changed self-fuse limit', not_if_running = True)
+            # Refresh BCH pool tags. Token rounds always have a one-player limit.
+            with self.wallet.lock:
+                for f in self.wallet._fusions:
+                    if not isinstance(f, token_wallet.TokenFusion):
+                        f.stop('User changed self-fuse limit', not_if_running=True)
         self.refresh()
 
     def closeEvent(self, event):
@@ -1624,14 +2014,18 @@ class FusionsWindow(ServerFusionsBaseMixin, QDialog):
         clayout = QVBoxLayout(clientbox)
 
         self.t_active_fusions = QTreeWidget()
-        self.t_active_fusions.setHeaderLabels([_('Wallet'), _('Status'), _('Status Extra')])
+        self.t_active_fusions.setRootIsDecorated(False)
+        self.t_active_fusions.setHeaderLabels([_('Wallet'), _('Asset'), _('Status'), _('Status Extra')])
+        self.t_active_fusions.setColumnWidth(0, 135)
+        self.t_active_fusions.setColumnWidth(1, 175)
+        self.t_active_fusions.setColumnWidth(2, 80)
         self.t_active_fusions.setContextMenuPolicy(Qt.CustomContextMenu)
         self.t_active_fusions.customContextMenuRequested.connect(self.create_menu_active_fusions)
         self.t_active_fusions.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.t_active_fusions.itemDoubleClicked.connect(self.on_double_clicked)
         clayout.addWidget(self.t_active_fusions)
 
-        self.resize(520, 240)  # TODO: Have this somehow not be hard-coded
+        self.resize(700, 240)  # TODO: Have this somehow not be hard-coded
 
     def refresh(self):
         tree = self.t_active_fusions
@@ -1641,10 +2035,12 @@ class FusionsWindow(ServerFusionsBaseMixin, QDialog):
         tree.clear()
         for fusion in reversed(self.plugin.get_all_fusions()):
             wname = fusion.target_wallet.diagnostic_name()
+            asset, asset_tip = token_qt.fusion_asset(self.plugin, fusion)
             status, status_ext = fusion.status
-            item = QTreeWidgetItem( [ wname, status, status_ext] )
+            item = QTreeWidgetItem([wname, asset, status, status_ext])
             item.setToolTip(0, wname)  # this doesn't always fit in the column
-            item.setToolTip(2, status_ext or '')  # neither does this
+            item.setToolTip(1, asset_tip)
+            item.setToolTip(3, status_ext or '')  # neither does this
             item.setData(0, Qt.UserRole, weakref.ref(fusion))
             if fusion in reselect_fusions:
                 reselect_items.append(item)
