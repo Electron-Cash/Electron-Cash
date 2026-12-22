@@ -487,6 +487,9 @@ class FusionPlugin(BasePlugin):
             wallet._cashfusion_is_fuz_txid_cache = dict()
             # cache: stores a map of address -> fusion_depth if the address has fuz utxos
             wallet._cashfusion_address_cache = dict()
+            # cache: stores a map of address -> (len(wallet.transactions), deepest
+            # require_depth proven negative) for addresses with no fuz utxos
+            wallet._cashfusion_address_cache_negative = dict()
             # all accesses to the above must be protected by wallet.lock
 
         if Conf(wallet).autofuse:
@@ -510,6 +513,7 @@ class FusionPlugin(BasePlugin):
                 del wallet._fusions_auto
                 del wallet._cashfusion_is_fuz_txid_cache
                 del wallet._cashfusion_address_cache
+                del wallet._cashfusion_address_cache_negative
         except AttributeError:
             pass
         return [f for f in fusions if f.is_alive()]
@@ -833,12 +837,30 @@ class FusionPlugin(BasePlugin):
         if cached_val is not None and cached_val >= require_depth:
             return True
 
+        # Negative results are cached too: without this, every row in the
+        # Coins tab (see utxo_list_item_setup) re-derives this address's
+        # whole UTXO set via get_addr_utxo() and re-scans it, which is
+        # quadratic in the number of coins on busy addresses (minutes of
+        # UI freeze for wallets with many UTXOs). The entry is tied to
+        # len(wallet.transactions) so any new tx (spent or received)
+        # invalidates it, and on_wallet_transaction() clears it on the
+        # usual network path. A negative at depth d implies a negative
+        # for every shallower depth, so only the deepest proven-negative
+        # depth needs to be remembered.
+        neg_cache = wallet._cashfusion_address_cache_negative
+        tx_count = len(wallet.transactions)
+        neg_entry = neg_cache.get(address)
+        if neg_entry is not None and neg_entry[0] == tx_count and neg_entry[1] >= require_depth:
+            return False
+
         utxos = wallet.get_addr_utxo(address)
         for coin in utxos.values():
             if cls.is_fuz_coin(wallet, coin, require_depth=require_depth):
                 if cached_val is None or cached_val < require_depth:
                     cache[address] = require_depth
                 return True
+        if neg_entry is None or neg_entry[0] != tx_count or neg_entry[1] < require_depth:
+            neg_cache[address] = (tx_count, require_depth)
         return False
 
     @staticmethod
@@ -851,6 +873,7 @@ class FusionPlugin(BasePlugin):
             if hasattr(wallet, '_cashfusion_address_cache'):
                 with wallet.lock:
                     wallet._cashfusion_address_cache.clear()
+                    wallet._cashfusion_address_cache_negative.clear()
 
     @daemon_command
     def fusion_server_start(self, daemon, config):
