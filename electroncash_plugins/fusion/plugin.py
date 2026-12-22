@@ -847,9 +847,7 @@ class FusionPlugin(BasePlugin):
         # usual network path. A negative at depth d implies a negative
         # for every shallower depth, so only the deepest proven-negative
         # depth needs to be remembered.
-        neg_cache = getattr(wallet, '_cashfusion_address_cache_negative', None)
-        if neg_cache is None:
-            neg_cache = wallet._cashfusion_address_cache_negative = {}
+        neg_cache = wallet._cashfusion_address_cache_negative
         tx_count = len(wallet.transactions)
         neg_entry = neg_cache.get(address)
         if neg_entry is not None and neg_entry[0] == tx_count and neg_entry[1] >= require_depth:
