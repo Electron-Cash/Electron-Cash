@@ -873,8 +873,7 @@ class FusionPlugin(BasePlugin):
             if hasattr(wallet, '_cashfusion_address_cache'):
                 with wallet.lock:
                     wallet._cashfusion_address_cache.clear()
-                    if hasattr(wallet, '_cashfusion_address_cache_negative'):
-                        wallet._cashfusion_address_cache_negative.clear()
+                    wallet._cashfusion_address_cache_negative.clear()
 
     @daemon_command
     def fusion_server_start(self, daemon, config):
