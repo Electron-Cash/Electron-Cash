@@ -176,7 +176,10 @@ def validate_proof_internal(proofblob, commitment, all_components, bad_component
     contrib = component_contrib(comp, component_feerate)
 
     P_committed = commitment.amount_commitment
-    claimed_commit = Protocol.PEDERSEN.commit(contrib, int.from_bytes(msg.pedersen_nonce,'big'))
+    try:
+        claimed_commit = Protocol.PEDERSEN.commit(contrib, int.from_bytes(msg.pedersen_nonce,'big'))
+    except Exception:
+        raise ValidationError("pedersen commitment mismatch")
     check(P_committed == claimed_commit.P_uncompressed, "pedersen commitment mismatch")
 
     if comp.WhichOneof('component') == 'input':

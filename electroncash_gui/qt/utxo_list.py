@@ -27,7 +27,6 @@
 # SOFTWARE.
 from .util import *
 from electroncash.address import Address
-from electroncash.bitcoin import COINBASE_MATURITY
 from electroncash.i18n import _, ngettext
 from electroncash.plugins import run_hook
 from electroncash.util import profiler, PrintError
@@ -118,7 +117,7 @@ class UTXOList(MyTreeWidget, PrintError):
     @if_not_dead
     @profiler
     def on_update(self):
-        local_maturity_height = (self.wallet.get_local_height()+1) - COINBASE_MATURITY
+        mempool_height = self.wallet.get_local_height() + 1
         prev_selection = self.get_selected() # cache previous selection, if any
         self.clear()
         ca_by_addr = defaultdict(list)
@@ -147,7 +146,7 @@ class UTXOList(MyTreeWidget, PrintError):
                 address_text = f'{ca_info.emoji} {address_text}'  # prepend the address emoji char
                 tool_tip0 = self.wallet.cashacct.fmt_info(ca_info, emoji=True)
             height = x['height']
-            is_immature = x['coinbase'] and height > local_maturity_height
+            is_immature = x['coinbase'] and self.wallet.is_coinbase_height_immature(height, mempool_height)
             name = self.get_name(x)
             name_short = self.get_name_short(x)
             label = self.wallet.get_label(x['prevout_hash'])
@@ -160,6 +159,9 @@ class UTXOList(MyTreeWidget, PrintError):
                 utxo_item.setToolTip(0, tool_tip0)
             utxo_item.setToolTip(4, name)  # just in case they like to see lots of hex digits :)
             utxo_item.DataRole = Qt.UserRole+100 # set this here to avoid sorting based on Qt.UserRole+1
+            # numeric sort keys; parsing the display text per comparison is too slow for big wallets
+            utxo_item.setData(self.Col.amount, utxo_item.DataRole, x['value'])
+            utxo_item.setData(self.Col.height, utxo_item.DataRole, height)
             utxo_item.setFont(0, self.monospaceFont)
             utxo_item.setFont(2, self.monospaceFont)
             utxo_item.setFont(4, self.monospaceFont)

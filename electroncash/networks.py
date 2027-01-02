@@ -1,7 +1,7 @@
 # Electron Cash - lightweight Bitcoin Cash client
 # Copyright (C) 2011 thomasv@gitorious
 # Copyright (C) 2017 Neil Booth
-# Copyright (C) 2023 The Electron Cash Developers
+# Copyright (C) 2023-2026 The Electron Cash Developers
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -25,6 +25,7 @@
 
 import json
 import pkgutil
+from typing import Optional
 
 from .asert_daa import ASERTDaa, Anchor
 
@@ -48,6 +49,12 @@ class AbstractNet:
     DEFAULT_UNIT = "BCH"
     RPA_START_HEIGHT = 0
     PAYTACA_HOST = ""
+    # May 15, 2027 12:00 UTC; upgrade 2027 activation medium-time-past (the same for all nets except for ChipNet)
+    UPGRADE_2027_MTP = 1810382400
+    # This is None for now for all nets. Future code that checkpoints upgrade2027 can then set this on a per-net
+    # basis. We use this height to fast-path calculations related to deriving the tick count of a block header,
+    # etc.
+    UPGRADE_2027_HEIGHT: Optional[int] = None
 
 
 class MainNet(AbstractNet):
@@ -80,8 +87,8 @@ class MainNet(AbstractNet):
     #    network.synchronous_get(("blockchain.block.header", [height, height]))
     #
     # Consult the ElectrumX documentation for more details.
-    VERIFICATION_BLOCK_MERKLE_ROOT = "08fbd96247c25c64cbc27750665d2c160bd2405125939b5bed96bcb9e273cdaf"
-    VERIFICATION_BLOCK_HEIGHT = 950019
+    VERIFICATION_BLOCK_HEIGHT = 983750
+    VERIFICATION_BLOCK_MERKLE_ROOT = "158f766b3bbf7e17bceb4bff029f1939dbb84a92591e6be9b8784124843aa63c"
     asert_daa = ASERTDaa(is_testnet=False)
     # Note: We *must* specify the anchor if the checkpoint is after the anchor, due to the way
     # blockchain.py skips headers after the checkpoint.  So all instances that have a checkpoint
@@ -121,8 +128,8 @@ class TestNet(AbstractNet):
     BITCOIN_CASH_FORK_BLOCK_HEIGHT = 1155876
     BITCOIN_CASH_FORK_BLOCK_HASH = "00000000000e38fef93ed9582a7df43815d5c2ba9fd37ef70c9a0ea4a285b8f5"
 
-    VERIFICATION_BLOCK_MERKLE_ROOT = "efbe18fd81badc08121e0779a424a77effbc68c37fb859f8b554f65b873aa704"
-    VERIFICATION_BLOCK_HEIGHT = 1707442
+    VERIFICATION_BLOCK_HEIGHT = 1742000
+    VERIFICATION_BLOCK_MERKLE_ROOT = "bab3ad766e103601b8a71318b660b27e5ad237b17a53240c57905b74694e39c3"
     asert_daa = ASERTDaa(is_testnet=True)
     asert_daa.anchor = Anchor(height=1421481, bits=486604799, prev_time=1605445400)
 
@@ -152,8 +159,8 @@ class TestNet4(TestNet):
     # Nov 13. 2017 HF to CW144 DAA height (height of last block mined on old DAA)
     CW144_HEIGHT = 3000
 
-    VERIFICATION_BLOCK_MERKLE_ROOT = "036cf826e9f5c6ed6aed07ec3046a15034f4238ec3cd210f8a44a13af3878012"
-    VERIFICATION_BLOCK_HEIGHT = 302729
+    VERIFICATION_BLOCK_HEIGHT = 338000
+    VERIFICATION_BLOCK_MERKLE_ROOT = "d90134da57103a700cee8ccdf20fd515d32c5a953968f86da5bb489aac855d17"
     asert_daa = ASERTDaa(is_testnet=True)  # Redeclare to get instance for this subclass
     asert_daa.anchor = Anchor(height=16844, bits=486604799, prev_time=1605451779)
 
@@ -164,9 +171,13 @@ class ChipNet(TestNet4):
     HEADERS_URL = "http://bitcoincash.com/files/chipnet_headers"  # Unused
     DEFAULT_SERVERS = _read_json_dict('servers_chipnet.json')  # DO NOT MODIFY IN CLIENT CODE
     DEFAULT_PORTS = {'t': '64001', 's': '64002'}
-    VERIFICATION_BLOCK_MERKLE_ROOT = "59a2a6a10b2fa406a8b22a16b934307159319454098fdddeae7148c801326c6c"
-    VERIFICATION_BLOCK_HEIGHT = 302144
-
+    VERIFICATION_BLOCK_HEIGHT = 390000
+    VERIFICATION_BLOCK_MERKLE_ROOT = "f48cc43099a2727581e2ba4c88911d850ba7b800bb9028a004d7a0aefa918097"
+    # Since the Upgrade2027 activation height is checkpointed, we can just provide it here and avoid slow-ish
+    # lookups in blockchain.py, function _get_1_min_activation_height.
+    UPGRADE_2027_HEIGHT = 332450
+    # "Upgrade2027" on ChipNet activates early: Nov. 15, 2026 12:00 UTC
+    UPGRADE_2027_MTP = 1794744000
 
 class ScaleNet(TestNet):
     GENESIS = "00000000e6453dc2dfe1ffa19023f86002eb11dbb8e87d0291a4599f0430be52"
@@ -185,8 +196,8 @@ class ScaleNet(TestNet):
     # Nov 13. 2017 HF to CW144 DAA height (height of last block mined on old DAA)
     CW144_HEIGHT = 3000
 
-    VERIFICATION_BLOCK_MERKLE_ROOT = "41eb32849a353fcb408c8b25e84578c714dbdc5ee774d0fbe25e85755250df6a"
     VERIFICATION_BLOCK_HEIGHT = 2016
+    VERIFICATION_BLOCK_MERKLE_ROOT = "41eb32849a353fcb408c8b25e84578c714dbdc5ee774d0fbe25e85755250df6a"
     asert_daa = ASERTDaa(is_testnet=False)  # Despite being a "testnet", ScaleNet uses 2d half-life
     asert_daa.anchor = None  # Intentionally not specified because it's after checkpoint; blockchain.py will calculate
 

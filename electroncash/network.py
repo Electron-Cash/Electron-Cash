@@ -1,6 +1,6 @@
 # Electrum - Lightweight Bitcoin Client
 # Copyright (c) 2011-2016 Thomas Voegtlin
-# Copyright (C) 2017-2020 The Electron Cash Developers
+# Copyright (C) 2017-2026 The Electron Cash Developers
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -1826,6 +1826,12 @@ class Network(util.DaemonThread):
     def get_local_height(self):
         return self.blockchain().height()
 
+    def suggest_locktime(self) -> int:
+        ticks = self.blockchain().tip_ticks()
+        if ticks is not None:
+            return ticks // 600
+        return 0
+
     def synchronous_get(self, request, timeout=30):
         q = queue.Queue()
         self.send([request], q.put)
@@ -1954,12 +1960,7 @@ class Network(util.DaemonThread):
             server_msg = str(server_msg)
         server_msg = server_msg.replace("\n", r"\n") # replace \n with slash-n because dict does this.
         if r'dust' in server_msg:
-            dust_thold = 546
-            try:
-                from .wallet import dust_threshold
-                dust_thold = dust_threshold(Network.get_instance())
-            except: pass
-            return _("Transaction could not be broadcast due to dust outputs (dust threshold is {} satoshis).").format(dust_thold)
+            return _("Transaction could not be broadcast due to dust outputs (dust threshold varies based on output characteristics).")
         elif r'Missing inputs' in server_msg or r'Inputs unavailable' in server_msg or r"bad-txns-inputs-spent" in server_msg or r"bad-txns-inputs-missingorspent" in server_msg:
             return _("Transaction could not be broadcast due to missing, already-spent, or otherwise invalid inputs.")
         elif r"transaction already in block chain" in server_msg:

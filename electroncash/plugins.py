@@ -68,6 +68,10 @@ class ExternalPluginCodes(IntEnum):
 INTERNAL_USE_PREFIX = 'use_'
 EXTERNAL_USE_PREFIX = 'use_external_'
 
+# Plugins that used to be shipped as external ZIPs and are now bundled. Only
+# these carry an enabled external setting over to the internal plugin.
+BUNDLED_PLUGIN_REPLACEMENTS = frozenset({'wizardconnect'})
+
 
 class Plugins(DaemonThread):
 
@@ -191,6 +195,7 @@ class Plugins(DaemonThread):
             package_name = metadata['package_name']
             if package_name in self.internal_plugin_metadata:
                 self.print_error("internal plugin also named '%s', external '%s' rejected" % (package_name, file_name))
+                self._enable_internal_plugin_for_rejected_external(package_name)
                 continue
             if not self.register_plugin(package_name, metadata, is_external=True):
                 continue
@@ -203,6 +208,34 @@ class Plugins(DaemonThread):
                 except BaseException as e:
                     traceback.print_exc(file=sys.stdout) # shouldn't this be... suppressed unless -v?
                     self.print_error(f"cannot initialize plugin {package_name} {e!r}")
+
+    def _enable_internal_plugin_for_rejected_external(self, name):
+        """A plugin that used to be installed as a ZIP is now bundled.
+
+        The ZIP is rejected, so carry over the user's choice: if they had the
+        external plugin enabled and never chose for the internal one, enable
+        and load the internal plugin.
+        """
+        if name not in BUNDLED_PLUGIN_REPLACEMENTS:
+            return
+        if self.config.get(EXTERNAL_USE_PREFIX + name) is not True:
+            return
+        conf_key = INTERNAL_USE_PREFIX + name
+        if self.config.get(conf_key) is not None:
+            return
+        try:
+            self.config.set_key(conf_key, True)
+        except OSError as e:
+            self.print_error(f"cannot save plugin setting {conf_key}: {e!r}")
+        if self.internal_plugin_metadata[name].get('requires_wallet_type'):
+            return
+        if name in self.internal_plugins:
+            return
+        try:
+            self.load_internal_plugin(name)
+        except BaseException as e:
+            fmt = traceback.format_exc()
+            self.print_error(f"cannot initialize plugin {name}: {e!r} {fmt}")
 
     def get_internal_plugin(self, name, force_load=False):
         if force_load and name not in self.internal_plugins:
@@ -441,6 +474,9 @@ class Plugins(DaemonThread):
         file_name = os.path.basename(plugin_original_path)
         leading_name, ext = os.path.splitext(file_name)
         package_name = metadata.get("package_name", leading_name)
+        # A bundled plugin with this name would run alongside the ZIP.
+        if package_name in self.internal_plugin_metadata:
+            return ExternalPluginCodes.NAME_ALREADY_IN_USE
         # Ensure it is not already installed.
         if package_name in self.external_plugins or package_name in self.external_plugin_metadata:
             return ExternalPluginCodes.NAME_ALREADY_IN_USE

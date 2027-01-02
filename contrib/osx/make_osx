@@ -41,6 +41,10 @@ function DoCodeSignMaybe { # ARGS: infoName fileOrDirName codesignIdentity
     codesign -f -v $deep -s "$identity" $preserve_arg $hardened_arg "$file" || fail "Could not code sign ${infoName}"
 }
 
+function IsLegacyMacOSBuilder { # ARGS: None; returns logical true if x86 and macOS Mojave, false otherwise
+  [ $(uname -m) == "x86_64" ] && (( $(uname -r | cut -f 1 -d .) <= 18 ))
+}
+
 cd $build_dir/../..
 
 VERSION=`git_describe_filtered`
@@ -76,7 +80,16 @@ have_brew=`which brew`
 have_macports=`which port`
 if [ -n "$have_brew" ]; then
     info "Ensuring build prerequisites are installed via brew"
-    for a in autoconf automake coreutils gettext libtool openssl@1.1 readline sqlite3 xz zlib swig ; do
+    if IsLegacyMacOSBuilder; then
+        # Legacy
+        pkgs="autoconf automake coreutils gettext libtool openssl@1.1 readline sqlite3 xz zlib swig"
+    else
+        brew info openssl@1.1 > /dev/null 2>&1 && OPENSSL="openssl@1.1" || OPENSSL=openssl
+        brew info autoconf-archive > /dev/null 2>&1 && AUTOCONF_ARCHIVE="autoconf-archive" || AUTOCONF_ARCHIVE=""
+        brew info libiconv > /dev/null 2>&1 && LIBICONV="libiconv" || LIBICONV=""
+        pkgs="autoconf $AUTOCONF_ARCHIVE automake coreutils gettext $LIBICONV libtool $OPENSSL pkgconf readline sqlite3 xz zlib swig"
+    fi
+    for a in $pkgs; do
         brew list $a > /dev/null 2>&1
         if [ "$?" != "0" ]; then
             info "Installing $a"
@@ -197,10 +210,10 @@ info "Making locale..."
 python3 ./contrib/make_locale || fail "Failed to make locale..."
 
 info "Downloading libusb..."
-curl -L https://github.com/cculianu/Electron-Cash-Build-Tools/releases/download/v1.0/libusb-1.0.21.el_capitan.bottle.tar.gz | \
-    tar xz --directory $BUILDDIR || fail "Could not download libusb"
-verify_hash $BUILDDIR/libusb/1.0.21/lib/libusb-1.0.dylib d147e7382dfa676d93e8b17d160d50f68e4b01f58f3647c90a8899a7a0519ca3  # this exits on failure
-cp -fp $BUILDDIR/libusb/1.0.21/lib/libusb-1.0.dylib contrib/osx || fail "Could not copy libusb"
+curl -L https://github.com/cculianu/Electron-Cash-Build-Tools/releases/download/v1.0/libusb-1.0.dylib.gz | \
+    gunzip -c > $BUILDDIR/libusb-1.0.dylib || fail "Could not download libusb"
+verify_hash $BUILDDIR/libusb-1.0.dylib c8735d48dd6d01681303b157e794c9d4cdc16f14e15ee0751afdf6020db03ae1  # this exits on failure
+mv -vf $BUILDDIR/libusb-1.0.dylib contrib/osx/. || fail "Could not move libusb into place"
 
 # Build ZBar
 contrib/make_zbar && mv -vf electroncash/libzbar.0.dylib contrib/osx/. || fail "Could not build ZBar"
@@ -230,11 +243,28 @@ contrib/make_zlib && contrib/make_libevent && contrib/make_openssl && contrib/ma
 
 info "Installing requirements..."
 python3 -m pip install -r ./contrib/deterministic-build/requirements.txt --user || fail "Could not install requirements"
-python3 -m pip install -r ./contrib/deterministic-build/requirements-binaries.txt --user || fail "Could not install binary requirements"
+if IsLegacyMacOSBuilder; then
+    # Building on mojave, with older brew, etc, this works.
+    info "Legacy x86_64 macOS: Using pinned requirements-binaries"
+    python3 -m pip install -r ./contrib/deterministic-build/requirements-binaries.txt --user || fail "Could not install binary requirements"
+else
+    # Note that on newer macos the deterministic requirements-binaries now fails, fall back to simple requirements.
+    # We are not deterministic anyway on this platform so it's fine.
+    info "Non-legacy macOS: Using non-pinned requirements-binaries"
+    python3 -m pip install -r ./contrib/requirements/requirements-binaries-osx-sonoma.txt --user || fail "Could not install binary requirements"
+fi
 
 info "Installing hardware wallet requirements..."
-python3 -m pip install -r ./contrib/deterministic-build/requirements-hw.txt --user || \
-fail "Could not install hardware wallet requirements"
+if IsLegacyMacOSBuilder; then
+    # Building on mojave, with older brew, etc, this works.
+    info "Legacy x86_64 macOS: Using pinned requirements-hw"
+    python3 -m pip install -r ./contrib/deterministic-build/requirements-hw.txt --user || fail "Could not install hardware wallet requirements"
+else
+    # Note that on newer macos the deterministic requirements-hw now fails, fall back to simple requirements.
+    # We are not deterministic anyway on this platform so it's fine.
+    info "Non-legacy macOS: Using non-pinned requirements-hw"
+    python3 -m pip install -r ./contrib/requirements/requirements-hw.txt --user || fail "Could not install hardware wallet requirements"
+fi
 
 info "Building $PACKAGE..."
 python3 setup.py install --user > /dev/null || fail "Could not build $PACKAGE"

@@ -2,7 +2,7 @@
 # Copyright (C) 2015 Thomas Voegtlin
 #
 # Electron Cash - Bitcoin Cash thin client
-# Copyright (C) 2017-2023 The Electron Cash Developers
+# Copyright (C) 2017-2026 The Electron Cash Developers
 #
 # Permission is hereby granted, free of charge, to any person
 # obtaining a copy of this software and associated documentation files
@@ -213,7 +213,7 @@ def sweep(privkeys, network, config, recipient, fee=None, imax=100, sign_schnorr
         raise NotEnoughFunds(_('Not enough funds on address.') + '\nTotal: %d satoshis\nFee: %d\nDust Threshold: %d'%(total, fee, dust_threshold(network)))
 
     outputs = [(TYPE_ADDRESS, recipient, total - fee)]
-    locktime = network.get_local_height()
+    locktime = network.suggest_locktime()
 
     tx = Transaction.from_io(inputs, outputs, locktime=locktime, sign_schnorr=sign_schnorr)
     tx.BIP69_sort()
@@ -318,7 +318,7 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         # Removes defunct entries from self.pruned_txo asynchronously
         self.pruned_txo_cleaner_thread = None
 
-        # Cache of Address -> (c,u,x) balance. This cache is used by
+        # Cache of Address -> (maturity_key, balance tuple). This cache is used by
         # get_addr_balance to significantly speed it up (it is called a lot).
         # Cache entries are invalidated when tx's are seen involving this
         # address (address history chages). Entries to this cache are added
@@ -830,9 +830,28 @@ class Abstract_Wallet(PrintError, SPVDelegate):
                 if tx is not None:
                     self.add_transaction(tx_hash, tx)
                     save = True
+
+        stale = self._find_spend_without_coin(my_addrs)
+        if stale:
+            # The saved history is inconsistent; download it again from the server.
+            self.print_error("history spends a coin it never received:", *stale, "- clearing history")
+            self.clear_history()
+            # Let the synchronizer subscribe to retired change addresses again.
+            self.storage.put('synchronizer_retired_change_scripthashes', [])
+            save = True
         if save:
             self.save_transactions()
             self.cashacct.save()
+
+    def _find_spend_without_coin(self, addrs):
+        """Returns (address, 'txid:n') for the first saved spend of a coin that
+        the address's history does not show it receiving, or None."""
+        for addr in addrs:
+            received, spent = self.get_addr_io(addr, sets_only=True)
+            spends_not_received = spent - received
+            if spends_not_received:
+                return addr, next(iter(spends_not_received))
+        return None
 
     def basename(self):
         return os.path.basename(self.storage.path) if self.storage.path else f"memory:{id(self.storage)}"
@@ -1041,6 +1060,14 @@ class Abstract_Wallet(PrintError, SPVDelegate):
     def get_local_height(self):
         """ return last known height if we are offline """
         return self.network.get_local_height() if self.network else self.storage.get('stored_height', 0)
+
+    def suggest_locktime(self) -> int:
+        """ Returns an appropriate nLockTime for a transaction. If we are offline or no blockchain, returns 0,
+        otherwise returns either the blockchain height if before 1-min blocks activated, or, if after it activated, then
+        we return the tip's tick count divided by 600."""
+        if self.network:
+            return self.network.suggest_locktime() or 0
+        return 0  # Default to just 0 for safety
 
     def get_tx_height(self, tx_hash):
         """ return the height and timestamp of a verified transaction. """
@@ -1331,8 +1358,18 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         return self.TxInfo3(tx_hash, status, label, can_broadcast, amount, fee, height, conf, timestamp, exp_n,
                             status_enum, input_token_data)
 
-    def get_addr_io(self, address):
+    def get_addr_io(self, address, *, sets_only=False):
+        """Returns (received, sent) for address. With sets_only, returns only
+        the two sets of 'txid:n' keys."""
         h = self.get_address_history(address)
+        if sets_only:
+            received = {f'{tx_hash}:{n}'
+                        for tx_hash, _ in h
+                        for n, _v, _cb in self.txo.get(tx_hash, {}).get(address, ())}
+            sent = {txi
+                    for tx_hash, _ in h
+                    for txi, _v in self.txi.get(tx_hash, {}).get(address, ())}
+            return received, sent
         received = {}
         sent = {}
         for tx_hash, height in h:
@@ -1378,6 +1415,40 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         received, sent = self.get_addr_io(address)
         return sum([v for height, v, is_cb, token_data in received.values()])
 
+    def is_coinbase_height_immature(self, cb_height: int, mempool_height = None, *, blockchain = None) -> int:
+        """Helper function to test if a coinbase coin at a particular height is immature versus a mempool height.
+        This test relies on the 1-min blocktime upgrade being activated, and if it isn't, it falls back to
+        using legacy height-based heuristics (100 blocks). Note that if there is no network, it also falls back to the
+        same legacy heuristics.
+
+        NOTE: After all networks have upgraded to 1-min blocks (and they are all checkpointed), this function can be
+        removed or simplified (and we can just use height-based heuristics again everywhere).
+        But for now we must do this.
+
+        Pass `blockchain` to evaluate several coins against one consistent chain state."""
+        if mempool_height is None:
+            mempool_height = self.get_local_height() + 1
+        if blockchain is None and self.network:
+            blockchain = self.network.blockchain()
+        if blockchain is not None:
+            mempool_ticks = blockchain.tick_count_for_height(mempool_height, no_slow_path=True)
+            cb_ticks = blockchain.tick_count_for_height(cb_height, no_slow_path=True)
+        else:
+            mempool_ticks = cb_ticks = None
+        if cb_ticks is None or mempool_ticks is None:
+            # 1-min blocks is not activated, or the network is down. Just use the height-based heuristic.
+            # Should be safe to do that here.
+            cb_maturity_legacy = COINBASE_MATURITY_TICKS // 600  # 100
+            return cb_height + cb_maturity_legacy > mempool_height
+        return cb_ticks + COINBASE_MATURITY_TICKS > mempool_ticks
+
+    @staticmethod
+    def _coinbase_maturity_key(mempool_height, blockchain):
+        """Returns what coinbase maturity depends on besides the coin's own height. Mempool ticks pin down the
+        1-min blocks activation height, so the coin's ticks follow from them."""
+        ticks = blockchain.tick_count_for_height(mempool_height, no_slow_path=True) if blockchain else None
+        return mempool_height, ticks
+
     def get_addr_balance(self, address, exclude_frozen_coins=False, *, tokens=False):
         """ Returns the balance of a bitcoin address as a tuple of:
             (confirmed_matured, unconfirmed, unmatured) if tokens == False or
@@ -1386,16 +1457,20 @@ class Abstract_Wallet(PrintError, SPVDelegate):
             freezing, not address-level. """
         assert isinstance(address, Address)
         mempoolHeight = self.get_local_height() + 1
+        # Read the chain once so the cache key and every maturity verdict below see the same state.
+        blockchain = self.network.blockchain() if self.network else None
+        maturity_key = self._coinbase_maturity_key(mempoolHeight, blockchain)
         return_arity = 3 + int(tokens)
         if not exclude_frozen_coins:
             # Note: We do not use the cache when excluding frozen coins as frozen status is
             # a dynamic quantity that can change at any time in the UI
             cached = self._addr_bal_cache.get(address)
             if cached is not None:
+                cached_key, cached_result = cached
                 # Account for the possible variation in tokens arg, leading to cached 3-tuple vs 4-tuple...
                 # Ensure the cached value has the arity we need for this invocation
-                if len(cached) >= return_arity:
-                    return cached[:return_arity]
+                if len(cached_result) >= return_arity and cached_key in (None, maturity_key):
+                    return cached_result[:return_arity]
         received, sent = self.get_addr_io(address)
         c = u = x = 0
         tok_locked = 0
@@ -1404,7 +1479,7 @@ class Abstract_Wallet(PrintError, SPVDelegate):
             if exclude_frozen_coins and (txo in self.frozen_coins or txo in self.frozen_coins_tmp):
                 continue
             had_cb = had_cb or is_cb  # remember if this address has ever seen a coinbase txo
-            if is_cb and tx_height + COINBASE_MATURITY > mempoolHeight:
+            if is_cb and self.is_coinbase_height_immature(tx_height, mempoolHeight, blockchain=blockchain):
                 x += v
             elif tx_height > 0:
                 c += v
@@ -1421,40 +1496,17 @@ class Abstract_Wallet(PrintError, SPVDelegate):
                 tok_locked += v
 
         result = (c, u, x, tok_locked)[:return_arity]
-        if not exclude_frozen_coins and not had_cb:
+        if not exclude_frozen_coins:
             # Cache the results.
             # Cache needs to be invalidated if a transaction is added to/
             # removed from addr history.  (See self._addr_bal_cache calls
             # related to this littered throughout this file).
             #
-            # Note that as a performance tweak we don't ever cache balances for
-            # addresses involving coinbase coins. The rationale being as
-            # follows: Caching of balances of the coinbase addresses involves
-            # a dynamic quantity: maturity of the coin (which considers the
-            # ever-changing block height).
-            #
-            # There wasn't a good place in this codebase to signal the maturity
-            # happening (and thus invalidate the cache entry for the exact
-            # address that holds the coinbase coin in question when a new
-            # block is found that matures a coinbase coin).
-            #
-            # In light of that fact, a possible approach would be to invalidate
-            # this entire cache when a new block arrives (this is what Electrum
-            # does). However, for Electron Cash with its focus on many addresses
-            # for privacy features such as integrated CashFusion --
-            # being notified in the wallet and invalidating the *entire* cache
-            # whenever a new block arrives (which is the exact time you do
-            # the most GUI refreshing and calling of this function) seems a bit
-            # heavy-handed, just for sake of the (relatively rare, for the
-            # average user) coinbase-carrying addresses.
-            #
-            # It's not a huge performance hit for the coinbase addresses to
-            # simply not cache their results, and have this function recompute
-            # their balance on each call, when you consider that as a
-            # consequence of this policy, all the other addresses that are
-            # non-coinbase can benefit from a cache that stays valid for longer
-            # than 1 block (so long as their balances haven't changed).
-            self._addr_bal_cache[address] = result  # Note that the arity of `result` may be 3 or 4 here
+            # Coinbase maturity depends on the chain tip, so balances of
+            # addresses with coinbase coins are only valid for the tip they
+            # were computed for.
+            cache_key = maturity_key if had_cb else None
+            self._addr_bal_cache[address] = (cache_key, result)  # Note that the arity of `result` may be 3 or 4 here
         return result
 
     def get_spendable_coins(self, domain, config, isInvoice=False):
@@ -1503,7 +1555,7 @@ class Abstract_Wallet(PrintError, SPVDelegate):
                     # calculated based off mempool height (chain tip height + 1).
                     # See bitcoind consensus/tx_verify.cpp Consensus::CheckTxInputs
                     # and also txmempool.cpp  CTxMemPool::removeForReorg.
-                    if mature and x['coinbase'] and mempoolHeight - x['height'] < COINBASE_MATURITY:
+                    if mature and x['coinbase'] and self.is_coinbase_height_immature(x['height'], mempoolHeight):
                         continue
                     coins.append(x)
                 if addr_set_out is not None and len(coins) > len_before:
@@ -2052,6 +2104,7 @@ class Abstract_Wallet(PrintError, SPVDelegate):
                 if not any(True for x in cur_hist if x[0] == txid):
                     cur_hist.append((txid, 0))
                     self._history[addr] = cur_hist
+                    self._addr_bal_cache.pop(addr, None)  # invalidate cache entry
 
     # Returned by get_history iff include_tokens arg is False
     TxHistory = namedtuple("TxHistory", "tx_hash, height, conf, timestamp, amount, balance")
@@ -2737,11 +2790,8 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         if bip69_sort:
             # Sort the inputs and outputs deterministically
             tx.BIP69_sort()
-        # Timelock tx to current height.
-        locktime = self.get_local_height()
-        if locktime == -1: # We have no local height data (no headers synced).
-            locktime = 0
-        tx.locktime = locktime
+        # Timelock tx
+        tx.locktime = self.suggest_locktime()
         run_hook('make_unsigned_transaction', self, tx)
 
         return tx
@@ -3396,26 +3446,29 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         """ Must be reimplemented in subclasses """
         raise RuntimeError("'get_keystores' is not implemented in this class: " + str(type(self)))
 
+    def set_wallet_advice(self, keystore, tx):
+        # setup "wallet advice" so Xpub wallets know how to sign 'fd' type tx inputs
+        # by giving them the sequence number ahead of time
+        if isinstance(keystore, BIP32_KeyStore):
+            for txin in tx.inputs():
+                for x_pubkey in txin['x_pubkeys']:
+                    try:
+                        _, addr = xpubkey_to_address(x_pubkey)
+                    except BadXPubKey:
+                        # Bad xpubkey can happen due to bad heuristic in Transaction.parse_scriptSig, See: #2958
+                        continue
+                    try:
+                        c, index = self.get_address_index(addr)
+                    except:
+                        continue
+                    if index is not None:
+                        keystore.set_wallet_advice(addr, [c,index])
+
     def can_sign(self, tx):
         if tx.is_complete():
             return False
         for k in self.get_keystores():
-            # setup "wallet advice" so Xpub wallets know how to sign 'fd' type tx inputs
-            # by giving them the sequence number ahead of time
-            if isinstance(k, BIP32_KeyStore):
-                for txin in tx.inputs():
-                    for x_pubkey in txin['x_pubkeys']:
-                        try:
-                            _, addr = xpubkey_to_address(x_pubkey)
-                        except BadXPubKey:
-                            # Bad xpubkey can happen due to bad heuristic in Transaction.parse_scriptSig, See: #2958
-                            continue
-                        try:
-                            c, index = self.get_address_index(addr)
-                        except:
-                            continue
-                        if index is not None:
-                            k.set_wallet_advice(addr, [c,index])
+            self.set_wallet_advice(k, tx)
             if k.can_sign(tx):
                 return True
         return False
@@ -3529,6 +3582,7 @@ class Abstract_Wallet(PrintError, SPVDelegate):
         # sign
         for k in self.get_keystores():
             try:
+                self.set_wallet_advice(k, tx)
                 if k.can_sign(tx):
                     k.sign_transaction(tx, password, use_cache=use_cache)
             except UserCancelled:

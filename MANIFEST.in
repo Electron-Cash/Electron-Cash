@@ -11,6 +11,8 @@ include contrib/requirements/requirements-web3.txt
 recursive-include electroncash *.py
 recursive-include electroncash_gui *.py
 recursive-include electroncash_plugins *.py
+recursive-include electroncash_plugins/wizardconnect *.png
+include electroncash_plugins/wizardconnect/LICENSE
 recursive-include packages *.py
 recursive-include packages cacert.pem
 include icons.qrc
