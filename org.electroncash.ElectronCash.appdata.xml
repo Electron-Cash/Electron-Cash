@@ -26,12 +26,75 @@
 	<url type="vcs-browser">https://github.com/Electron-Cash/Electron-Cash</url>
 	<content_rating type="oars-1.1" />
 	<releases>
-		<release version="4.4.7" date="2026-12-29" />
-		<release version="4.4.6.1" date="2026-09-22" />
-		<release version="4.4.6" date="2026-08-11" />
-		<release version="4.4.5" date="2026-05-08" />
-		<release version="4.4.4" date="2026-04-15" />
-		<release version="4.4.3" date="2026-03-05" />
+		<release version="4.4.7" date="2026-12-29">
+			<url type="details">https://github.com/Electron-Cash/Electron-Cash/releases/tag/4.4.7</url>
+			<description>
+				<p>Adds support for the May 2027 Bitcoin Cash 1-minute block upgrade, introduces the built-in WizardConnect plugin, and includes updated SSL certificates and bug fixes.</p>
+				<ul>
+					<li>Add support for the May 2027 BCH network upgrade (1-minute blocks)</li>
+					<li>Add integrated WizardConnect plugin</li>
+					<li>Update SSL certificates and network checkpoints</li>
+					<li>Sort Coins tab amount and height columns numerically and cache coinbase balances per chain tip</li>
+					<li>Improve CashFusion performance, wallet history resyncing, and CLI signing</li>
+					<li>Update Ledger and Satochip hardware wallet support</li>
+				</ul>
+			</description>
+		</release>
+		<release version="4.4.6.1" date="2026-09-22">
+			<url type="details">https://github.com/Electron-Cash/Electron-Cash/releases/tag/4.4.6.1</url>
+			<description>
+				<p>Maintenance release for Android packaging.</p>
+			</description>
+		</release>
+		<release version="4.4.6" date="2026-08-11">
+			<url type="details">https://github.com/Electron-Cash/Electron-Cash/releases/tag/4.4.6</url>
+			<description>
+				<p>Updates the bundled Tor binary to 0.4.9.11 for continued CashFusion and Tor proxy compatibility, along with stability fixes.</p>
+				<ul>
+					<li>Update bundled Tor to 0.4.9.11</li>
+					<li>Fix crash when using Reusable Payment Address (RPA) wallets</li>
+					<li>Fix rare crash in transaction input fetcher and expand transaction cache limit</li>
+					<li>Remove fixed value from network dust error and handle directory creation race condition</li>
+				</ul>
+			</description>
+		</release>
+		<release version="4.4.5" date="2026-05-08">
+			<url type="details">https://github.com/Electron-Cash/Electron-Cash/releases/tag/4.4.5</url>
+			<description>
+				<p>Adds full compatibility with the May 15, 2026 Bitcoin Cash network upgrade and fixes CashTokens dust limit and CLI issues.</p>
+				<ul>
+					<li>Support CashToken NFT commitments larger than 40 bytes for the May 2026 upgrade</li>
+					<li>Fix CashToken dust threshold calculation for non-P2PKH and token UTXOs</li>
+					<li>Fix CashToken serialization and deserialization in CLI RPC commands</li>
+					<li>Add --tokens_only and --exclude_tokens options to CLI address commands</li>
+				</ul>
+			</description>
+		</release>
+		<release version="4.4.4" date="2026-04-15">
+			<url type="details">https://github.com/Electron-Cash/Electron-Cash/releases/tag/4.4.4</url>
+			<description>
+				<p>Improves CashTokens UI usability, adds customizable table columns, and includes SPV security and startup fixes.</p>
+				<ul>
+					<li>Allow hiding, showing, resizing, and reordering table columns across tabs</li>
+					<li>Improve CashTokens tab sorting, search filtering, and Send tab max BCH estimation</li>
+					<li>Fix CVE-2012-2459 in SPV merkle proof verification</li>
+					<li>Skip loading orphaned fork files on startup</li>
+				</ul>
+			</description>
+		</release>
+		<release version="4.4.3" date="2026-03-05">
+			<url type="details">https://github.com/Electron-Cash/Electron-Cash/releases/tag/4.4.3</url>
+			<description>
+				<p>Expands CashTokens support with Send tab integration and BCMR metadata fetching, alongside performance and hardware wallet improvements.</p>
+				<ul>
+					<li>Enable CashTokens tabs by default with Send tab token support and BCMR metadata fetching</li>
+					<li>Add CashTokens support to payment requests and token history export</li>
+					<li>Speed up Coins and Addresses tabs for wallets with many UTXOs and addresses</li>
+					<li>Add BCH Ninja block explorers and update default Electrum servers</li>
+					<li>Improve Ledger and KeepKey hardware wallet compatibility and CLI transaction signing</li>
+				</ul>
+			</description>
+		</release>
 	</releases>
 	<screenshots>
 		<screenshot type="default">
