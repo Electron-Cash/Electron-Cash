@@ -363,10 +363,10 @@ class FusionServer(GenericServer):
 
         try:
             mytierpools = {t: self.waiting_pools[t] for t in msg.tiers}
-        except KeyError:
+        except KeyError as e:
             if self.stopping:
                 return
-            client.error(f"Invalid tier selected: {t}")
+            client.error(f"Invalid tier selected: {e.args[0]}")
         try:
             mytiers = list(mytierpools)
             rng.shuffle(mytiers) # shuffle the adding order so that if filling more than one pool, we don't have bias towards any particular tier
